@@ -1,148 +1,252 @@
 #for my girlfriend #
-from flask import Flask, render_template, request, redirect, url_for, session
+import os
+import sqlite3
+from flask import Flask, render_template_string, request, session, redirect, url_for
 from flask_socketio import SocketIO, emit
 
 app = Flask(__name__)
-# Change this secret key to any random string of letters and numbers
-app.config['SECRET_KEY'] = 'super-secret-admin-key-12345'
-socketio = SocketIO(app)
+app.config['SECRET_KEY'] = 'super-secret-key-change-this-in-production'
+socketio = SocketIO(app, cors_allowed_origins="*")
 
-# --- FIREWALL CONFIGURATION ---
-# Change these to your 2 users' names, questions, and answers
-USER_DB = {
-    "alice": {
-        "q": "What was the name of our first high school?", 
-        "a": "lincoln"
-    },
-    "bob": {
-        "q": "What city did we visit last summer?", 
-        "a": "chicago"
-    }
+# --- DATABASE SETUP ---
+DB_FILE = 'chat.db'
+
+def init_db():
+    """Initializes the database and creates the messages table if it doesn't exist."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            encrypted_text TEXT NOT NULL,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+def save_message(username, encrypted_text):
+    """Saves a single encrypted message to the database."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('INSERT INTO messages (username, encrypted_text) VALUES (?, ?)', (username, encrypted_text))
+    conn.commit()
+    conn.close()
+
+def get_chat_history():
+    """Retrieves all stored messages from the database."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute('SELECT username, encrypted_text FROM messages ORDER BY id ASC')
+    rows = cursor.fetchall()
+    conn.close()
+    return [{"username": row[0], "encrypted_text": row[1]} for row in rows]
+
+# Initialize the DB on startup
+init_db()
+
+# --- MOCK USERS CONFIGURATION ---
+USERS = {
+    "alice": {"answer": "lincoln", "question": "What is your favorite historical city?"},
+    "bob": {"answer": "chicago", "question": "What is your favorite historical city?"}
 }
 
-# --- SCREEN 1: THE GATEKEEPER ---
-@app.route('/', methods=['GET', 'POST'])
-def login():
-    error = None
-    if request.method == 'POST':
-        username = request.form.get('username').lower().strip()
-        answer = request.form.get('answer').lower().strip()
-        
-        if username in USER_DB and USER_DB[username]['a'] == answer:
-            session['user'] = username
-            return redirect(url_for('chat'))
-        else:
-            error = "Access Denied: Incorrect Username or Answer."
-        
-    return f'''
-    <html>
-    <head><title>Secure Gateway</title></head>
-    <body style="font-family:sans-serif; background:#121212; color:#fff; display:flex; justify-content:center; align-items:center; height:100vh; margin:0;">
-        <div style="background:#1e1e1e; padding:30px; border-radius:8px; box-shadow: 0 4px 10px rgba(0,0,0,0.3); width:300px;">
-            <h2 style="margin-top:0; color:#ff4a4a;">🔒 Security Firewall</h2>
-            {"<p style='color:#ff4a4a; font-size:14px;'>" + error + "</p>" if error else ""}
-            <form method="post">
-                <label>Username:</label><br>
-                <input type="text" name="username" style="width:100%; padding:8px; margin:8px 0 16px 0; background:#333; border:1px solid #444; color:#fff; border-radius:4px;" required><br>
-                <label>Security Question Answer:</label><br>
-                <input type="password" name="answer" style="width:100%; padding:8px; margin:8px 0 20px 0; background:#333; border:1px solid #444; color:#fff; border-radius:4px;" required><br>
-                <input type="submit" value="Verify Identity" style="width:100%; padding:10px; background:#007acc; border:none; color:fff; font-weight:bold; border-radius:4px; cursor:pointer;">
-            </form>
+# --- HTML TEMPLATES ---
+LOGIN_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Security Firewall</title>
+    <style>
+        body { background-color: #0d1117; color: #c9d1d9; font-family: sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        .login-card { background: #161b22; padding: 30px; border-radius: 8px; border: 1px solid #30363d; box-shadow: 0 4px 10px rgba(0,0,0,0.5); width: 320px; }
+        h2 { color: #58a6ff; margin-top: 0; text-align: center; }
+        input { width: 100%; padding: 10px; margin: 10px 0; background: #0d1117; border: 1px solid #30363d; color: white; border-radius: 4px; box-sizing: border-box; }
+        button { width: 100%; padding: 10px; background: #238636; border: none; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; margin-top: 10px; }
+        button:hover { background: #2ea043; }
+        .error { color: #f85149; text-align: center; font-size: 14px; margin-bottom: 10px; }
+    </style>
+</head>
+<body>
+    <div class="login-card">
+        <h2>🔒 Security Firewall</h2>
+        {% if error %}<div class="error">{{ error }}</div>{% endif %}
+        <form method="POST">
+            <input type="text" name="username" placeholder="Username" required autocomplete="off">
+            <input type="password" name="answer" placeholder="Security Question Answer" required>
+            <button type="submit">Verify Identity</button>
+        </form>
+    </div>
+</body>
+</html>
+"""
+
+CHAT_HTML = """
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Secure E2EE Chat</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
+    <style>
+        body { background-color: #0d1117; color: #c9d1d9; font-family: sans-serif; margin: 0; padding: 20px; display: flex; flex-direction: column; height: 95vh; }
+        .container { max-width: 800px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; flex-grow: 1; }
+        .header { background: #161b22; padding: 15px; border-radius: 8px 8px 0 0; border: 1px solid #30363d; display: flex; justify-content: space-between; align-items: center; }
+        .key-section { background: #21262d; padding: 15px; border-left: 1px solid #30363d; border-right: 1px solid #30363d; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+        .key-section input { flex-grow: 1; padding: 8px; background: #0d1117; border: 1px solid #30363d; color: #58a6ff; font-weight: bold; border-radius: 4px; }
+        .clear-btn { padding: 8px 15px; background: #da3637; border: none; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; }
+        .clear-btn:hover { background: #f85149; }
+        .chat-box { background: #161b22; border: 1px solid #30363d; border-top: none; border-bottom: none; flex-grow: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 10px; }
+        .message { padding: 10px 15px; border-radius: 6px; max-width: 70%; word-wrap: break-word; }
+        .msg-own { background: #238636; align-self: flex-end; color: white; }
+        .msg-other { background: #30363d; align-self: flex-start; }
+        .meta { font-size: 11px; opacity: 0.7; margin-bottom: 4px; font-weight: bold; }
+        .input-section { background: #161b22; padding: 15px; border-radius: 0 0 8px 8px; border: 1px solid #30363d; display: flex; gap: 10px; }
+        .input-section input { flex-grow: 1; padding: 10px; background: #0d1117; border: 1px solid #30363d; color: white; border-radius: 4px; }
+        .input-section button { padding: 10px 20px; background: #1f6feb; border: none; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; }
+        .logout-btn { color: #f85149; text-decoration: none; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h3>Terminal Connected as: <span style="color:#58a6ff;">{{ username }}</span></h3>
+            <a href="{{ url_for('logout') }}" class="logout-btn">Disconnect</a>
         </div>
-    </body>
-    </html>
-    '''
-
-# --- SCREEN 2: THE ENCRYPTED CHAT ROOM ---
-@app.route('/chat')
-def chat():
-    if 'user' not in session:
-        return redirect(url_for('login'))
-    
-    return '''
-    <html>
-    <head>
-        <title>Secret Chat</title>
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
-    </head>
-    <body style="font-family:sans-serif; background:#121212; color:#fff; margin:0; padding:20px;">
-        <div style="max-width:600px; margin: 0 auto; background:#1e1e1e; padding:20px; border-radius:8px;">
-            <div style="display:flex; justify-content:between; align-items:center; border-bottom:1px solid #333; padding-bottom:10px; margin-bottom:20px;">
-                <h2 style="margin:0; color:#00ffcc;">💬 End-to-End Encrypted Chat</h2>
-                <span style="background:#333; padding:5px 10px; border-radius:4px; font-size:12px;">User: ''' + session['user'].upper() + '''</span>
-            </div>
-            
-            <div style="margin-bottom:15px; background:#2a2a2a; padding:10px; border-radius:4px;">
-                <label style="font-size:13px; color:#aaa;">Step 1: Enter Shared Secret Encryption Key</label>
-                <input id="my_key" type="password" placeholder="Type secret key here..." style="width:100%; padding:8px; margin-top:5px; background:#121212; border:1px solid #444; color:#fff; border-radius:4px;">
-            </div>
-
-            <div id="messages" style="background:#121212; border:1px solid #333; height:350px; overflow-y:scroll; padding:15px; border-radius:4px; margin-bottom:15px;"></div>
-            
-            <div style="display:flex; gap:10px;">
-                <input id="msg" type="text" placeholder="Type a secure message..." style="flex-grow:1; padding:10px; background:#2a2a2a; border:1px solid #444; color:#fff; border-radius:4px;" onkeypress="if(event.key==='Enter') send()">
-                <button onclick="send()" style="padding:10px 20px; background:#00ffcc; border:none; color:#121212; font-weight:bold; border-radius:4px; cursor:pointer;">Send</button>
-            </div>
+        
+        <div class="key-section">
+            <label style="font-size:13px; font-weight:bold;">Step 1: Enter Shared Secret Encryption Key:</label>
+            <input type="password" id="secretKey" placeholder="Type key to encrypt/decrypt messages..." oninput="updateChatDisplay()">
+            <button class="clear-btn" onclick="clearLocalChat()">Clear Screen</button>
         </div>
 
-        <script>
-            var socket = io();
-            
-            function send() {
-                var text = document.getElementById('msg').value;
-                var key = document.getElementById('my_key').value;
-                
-                if(!text.strip) { if(text.trim() === "") return; }
-                if(!key) { 
-                    alert("⚠️ CRITICAL: You must enter your shared secret key to encrypt your message before sending!"); 
-                    return; 
+        <div class="chat-box" id="chatBox"></div>
+
+        <div class="input-section">
+            <input type="text" id="messageInput" placeholder="Type an encrypted message..." autocomplete="off">
+            <button onclick="sendMessage()">Send</button>
+        </div>
+    </div>
+
+    <script>
+        const socket = io();
+        const currentUsername = "{{ username }}";
+        
+        let messageHistory = {{ history | tojson }};
+
+        window.onload = function() {
+            updateChatDisplay();
+        };
+
+        function decryptData(cipherText, key) {
+            if (!key) return "🔒 [Encrypted Data - Enter correct key to view]";
+            try {
+                let bytes = CryptoJS.AES.decrypt(cipherText, key);
+                let decryptedText = bytes.toString(CryptoJS.enc.Utf8);
+                return decryptedText ? decryptedText : "🔒 [Encrypted Data - Enter correct key to view]";
+            } catch (e) {
+                return "🔒 [Encrypted Data - Enter correct key to view]";
+            }
+        }
+
+        function updateChatDisplay() {
+            const chatBox = document.getElementById('chatBox');
+            const key = document.getElementById('secretKey').value;
+            chatBox.innerHTML = ''; 
+
+            messageHistory.forEach(msg => {
+                const msgDiv = document.createElement('div');
+                msgDiv.classList.add('message');
+                if (msg.username === currentUsername) {
+                    msgDiv.classList.add('msg-own');
+                } else {
+                    msgDiv.classList.add('msg-other');
                 }
-                
-                // ENCRYPT: Message turns to gibberish right here in your browser
-                var encrypted = CryptoJS.AES.encrypt(text, key).toString();
-                
-                // Send the gibberish to the server
-                socket.emit('message', {msg: encrypted, user: "''' + session['user'] + '''"});
-                document.getElementById('msg').value = '';
+
+                let displayedText = decryptData(msg.encrypted_text, key);
+                msgDiv.innerHTML = `<div class="meta">${msg.username}</div><div>${displayedText}</div>`;
+                chatBox.appendChild(msgDiv);
+            });
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+
+        // NEW JAVASCRIPT FUNCTION TO WIPE CLIENT DISPLAY
+        function clearLocalChat() {
+            messageHistory = []; // Empty the temporary display array
+            updateChatDisplay(); // Refresh the screen to show it blank
+        }
+
+        function sendMessage() {
+            const input = document.getElementById('messageInput');
+            const key = document.getElementById('secretKey').value;
+            const plainText = input.value.trim();
+
+            if (!plainText) return;
+            if (!key) {
+                alert("Please enter your Shared Secret Encryption Key in Step 1 before sending!");
+                return;
             }
 
-            socket.on('message', function(data) {
-                var key = document.getElementById('my_key').value;
-                var displayMsg = "🔒 [Encrypted Data - Enter correct key to view]";
-                
-                if(key) {
-                    try {
-                        // DECRYPT: Try to turn gibberish back into text using the key
-                        var bytes  = CryptoJS.AES.decrypt(data.msg, key);
-                        var originalText = bytes.toString(CryptoJS.enc.Utf8);
-                        if(originalText) { 
-                            displayMsg = originalText; 
-                        }
-                    } catch(err) {
-                        displayMsg = "🔒 [Decryption Failed - Wrong Key]";
-                    }
-                }
-                
-                var div = document.createElement('div');
-                div.style.marginBottom = "10px";
-                div.innerHTML = "<strong style='color:#00ffcc'>" + data.user + ":</strong> <span style='word-wrap:break-word;'>" + displayMsg + "</span>";
-                
-                var msgBox = document.getElementById('messages');
-                msgBox.appendChild(div);
-                msgBox.scrollTop = msgBox.scrollHeight; // Auto-scroll to bottom
-            });
-        </script>
-    </body>
-    </html>
-    '''
+            let cipherText = CryptoJS.AES.encrypt(plainText, key).toString();
 
-# --- BACKEND SERVER TRANSMISSION ---
-@socketio.on('message')
+            socket.emit('new_message', {
+                username: currentUsername,
+                encrypted_text: cipherText
+            });
+
+            input.value = '';
+        }
+
+        socket.on('broadcast_message', function(msg) {
+            messageHistory.push(msg); 
+            updateChatDisplay();       
+        });
+    </script>
+</body>
+</html>
+"""
+
+# --- ROUTES ---
+@app.route('/', methods=['GET', 'POST'])
+def login():
+    if 'username' in session:
+        return redirect(url_for('chat'))
+        
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip().lower()
+        answer = request.form.get('answer', '').strip().lower()
+        
+        if username in USERS and USERS[username]['answer'] == answer:
+            session['username'] = username
+            return redirect(url_for('chat'))
+        else:
+            return render_template_string(LOGIN_HTML, error="Access Denied: Invalid Credentials.")
+            
+    return render_template_string(LOGIN_HTML, error=None)
+
+@app.route('/chat')
+def chat():
+    if 'username' not in session:
+        return redirect(url_for('login'))
+    
+    # Grab all historical encrypted messages from DB to prepopulate chat
+    history = get_chat_history()
+    return render_template_string(CHAT_HTML, username=session['username'], history=history)
+
+@app.route('/logout')
+def logout():
+    session.pop('username', None)
+    return redirect(url_for('login'))
+
+# --- WEBSOCKET EVENT ---
+@socketio.on('new_message')
 def handle_message(data):
-    # The server blindly forwards the data. 
-    # Because it's encrypted, the server owners/hackers can't read it.
-    emit('message', data, broadcast=True)
+    # Save the encrypted text straight to the database first
+    save_message(data['username'], data['encrypted_text'])
+    
+    # Broadcast out to everyone connected
+    emit('broadcast_message', data, broadcast=True)
 
 if __name__ == '__main__':
     socketio.run(app, debug=True, allow_unsafe_werkzeug=True)
