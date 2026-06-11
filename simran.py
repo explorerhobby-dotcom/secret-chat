@@ -1,4 +1,3 @@
-#for my girlfriend #
 import os
 import sqlite3
 from flask import Flask, render_template_string, request, session, redirect, url_for
@@ -12,7 +11,6 @@ socketio = SocketIO(app, cors_allowed_origins="*")
 DB_FILE = 'chat.db'
 
 def init_db():
-    """Initializes the database and creates the messages table if it doesn't exist."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute('''
@@ -27,7 +25,6 @@ def init_db():
     conn.close()
 
 def save_message(username, encrypted_text):
-    """Saves a single encrypted message to the database."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute('INSERT INTO messages (username, encrypted_text) VALUES (?, ?)', (username, encrypted_text))
@@ -35,7 +32,6 @@ def save_message(username, encrypted_text):
     conn.close()
 
 def get_chat_history():
-    """Retrieves all stored messages from the database."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute('SELECT username, encrypted_text FROM messages ORDER BY id ASC')
@@ -43,7 +39,6 @@ def get_chat_history():
     conn.close()
     return [{"username": row[0], "encrypted_text": row[1]} for row in rows]
 
-# Initialize the DB on startup
 init_db()
 
 # --- MOCK USERS CONFIGURATION ---
@@ -51,6 +46,10 @@ USERS = {
     "alice": {"answer": "lincoln", "question": "What is your favorite historical city?"},
     "bob": {"answer": "chicago", "question": "What is your favorite historical city?"}
 }
+
+# Global dictionary to track active users in memory
+# Maps socket session IDs to usernames
+ACTIVE_USERS = {}
 
 # --- HTML TEMPLATES ---
 LOGIN_HTML = """
@@ -93,6 +92,8 @@ CHAT_HTML = """
         body { background-color: #0d1117; color: #c9d1d9; font-family: sans-serif; margin: 0; padding: 20px; display: flex; flex-direction: column; height: 95vh; }
         .container { max-width: 800px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; flex-grow: 1; }
         .header { background: #161b22; padding: 15px; border-radius: 8px 8px 0 0; border: 1px solid #30363d; display: flex; justify-content: space-between; align-items: center; }
+        .roster-section { background: #0d1117; padding: 8px 15px; border-left: 1px solid #30363d; border-right: 1px solid #30363d; font-size: 13px; color: #8b949e; border-bottom: 1px solid #30363d;}
+        .online-badge { display: inline-block; padding: 2px 8px; background: #238636; color: white; border-radius: 10px; font-size: 11px; font-weight: bold; margin-left: 5px; }
         .key-section { background: #21262d; padding: 15px; border-left: 1px solid #30363d; border-right: 1px solid #30363d; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
         .key-section input { flex-grow: 1; padding: 8px; background: #0d1117; border: 1px solid #30363d; color: #58a6ff; font-weight: bold; border-radius: 4px; }
         .clear-btn { padding: 8px 15px; background: #da3637; border: none; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; }
@@ -115,6 +116,10 @@ CHAT_HTML = """
             <a href="{{ url_for('logout') }}" class="logout-btn">Disconnect</a>
         </div>
         
+        <div class="roster-section" id="rosterSection">
+            ⚡ Status: Checking active terminals...
+        </div>
+        
         <div class="key-section">
             <label style="font-size:13px; font-weight:bold;">Step 1: Enter Shared Secret Encryption Key:</label>
             <input type="password" id="secretKey" placeholder="Type key to encrypt/decrypt messages..." oninput="updateChatDisplay()">
@@ -130,14 +135,25 @@ CHAT_HTML = """
     </div>
 
     <script>
-        const socket = io();
+        // Pass user identity via connection query parameters
         const currentUsername = "{{ username }}";
+        const socket = io({ query: { username: currentUsername } });
         
         let messageHistory = {{ history | tojson }};
 
         window.onload = function() {
             updateChatDisplay();
         };
+
+        // Listen for active roster updates from the server
+        socket.on('update_roster', function(usersList) {
+            const roster = document.getElementById('rosterSection');
+            let html = "🟢 <b>Active Terminals:</b> ";
+            usersList.forEach(user => {
+                html += `<span class="online-badge">${user}</span> `;
+            });
+            roster.innerHTML = html;
+        });
 
         function decryptData(cipherText, key) {
             if (!key) return "🔒 [Encrypted Data - Enter correct key to view]";
@@ -171,10 +187,9 @@ CHAT_HTML = """
             chatBox.scrollTop = chatBox.scrollHeight;
         }
 
-        // NEW JAVASCRIPT FUNCTION TO WIPE CLIENT DISPLAY
         function clearLocalChat() {
-            messageHistory = []; // Empty the temporary display array
-            updateChatDisplay(); // Refresh the screen to show it blank
+            messageHistory = []; 
+            updateChatDisplay(); 
         }
 
         function sendMessage() {
@@ -229,8 +244,6 @@ def login():
 def chat():
     if 'username' not in session:
         return redirect(url_for('login'))
-    
-    # Grab all historical encrypted messages from DB to prepopulate chat
     history = get_chat_history()
     return render_template_string(CHAT_HTML, username=session['username'], history=history)
 
@@ -239,13 +252,25 @@ def logout():
     session.pop('username', None)
     return redirect(url_for('login'))
 
-# --- WEBSOCKET EVENT ---
+# --- WEBSOCKET TRACKING EVENTS ---
+@socketio.on('connect')
+def handle_connect():
+    username = request.args.get('username')
+    if username:
+        # Register user session connection ID
+        ACTIVE_USERS[request.sid] = username
+        # Send updated unique user list to everyone
+        emit('update_roster', list(set(ACTIVE_USERS.values())), broadcast=True)
+
+@socketio.on('disconnect')
+def handle_disconnect():
+    if request.sid in ACTIVE_USERS:
+        del ACTIVE_USERS[request.sid]
+        emit('update_roster', list(set(ACTIVE_USERS.values())), broadcast=True)
+
 @socketio.on('new_message')
 def handle_message(data):
-    # Save the encrypted text straight to the database first
     save_message(data['username'], data['encrypted_text'])
-    
-    # Broadcast out to everyone connected
     emit('broadcast_message', data, broadcast=True)
 
 if __name__ == '__main__':
