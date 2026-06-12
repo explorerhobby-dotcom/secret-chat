@@ -1,9 +1,76 @@
+import os
+import urllib.parse as urlparse
 from flask import Flask, render_template_string, request, session, redirect, url_for
 from flask_socketio import SocketIO, emit
+import psycopg2
+from psycopg2.extras import RealDictCursor
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'super-secret-key-change-this-in-production'
 socketio = SocketIO(app, cors_allowed_origins="*")
+
+# --- POSTGRESQL DATABASE SETUP ---
+DATABASE_URL = os.environ.get('DATABASE_URL')
+
+def get_db_connection():
+    # If running locally without the cloud DB variable, fallback or raise error
+    if not DATABASE_URL:
+        raise ValueError("DATABASE_URL environment variable is missing!")
+    
+    url = urlparse.urlparse(DATABASE_URL)
+    dbname = url.path[1:]
+    user = url.username
+    password = url.password
+    host = url.hostname
+    port = url.port
+
+    return psycopg2.connect(
+        dbname=dbname,
+        user=user,
+        password=password,
+        host=host,
+        port=port
+    )
+
+def init_db():
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    # Create tables using robust PostgreSQL syntax
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS messages (
+            id SERIAL PRIMARY KEY,
+            username VARCHAR(50) NOT NULL,
+            encrypted_text TEXT NOT NULL,
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+def save_message(username, encrypted_text):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        'INSERT INTO messages (username, encrypted_text) VALUES (%s, %s)',
+        (username, encrypted_text)
+    )
+    conn.commit()
+    cursor.close()
+    conn.close()
+
+def get_chat_history():
+    conn = get_db_connection()
+    # RealDictCursor returns rows as python dictionaries automatically
+    cursor = conn.cursor(cursor_factory=RealDictCursor)
+    cursor.execute('SELECT username, encrypted_text FROM messages ORDER BY id ASC')
+    rows = cursor.fetchall()
+    cursor.close()
+    conn.close()
+    return rows
+
+# Initialize the cloud database table on startup
+init_db()
 
 # --- MOCK USERS CONFIGURATION ---
 USERS = {
@@ -58,8 +125,6 @@ CHAT_HTML = """
         .online-badge { display: inline-block; padding: 2px 8px; background: #238636; color: white; border-radius: 10px; font-size: 11px; font-weight: bold; margin-left: 5px; }
         .key-section { background: #21262d; padding: 15px; border-left: 1px solid #30363d; border-right: 1px solid #30363d; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
         .key-section input { flex-grow: 1; padding: 8px; background: #0d1117; border: 1px solid #30363d; color: #58a6ff; font-weight: bold; border-radius: 4px; }
-        .clear-btn { padding: 8px 15px; background: #da3637; border: none; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; }
-        .clear-btn:hover { background: #f85149; }
         .chat-box { background: #161b22; border: 1px solid #30363d; border-top: none; border-bottom: none; flex-grow: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 10px; }
         .message { padding: 10px 15px; border-radius: 6px; max-width: 70%; word-wrap: break-word; }
         .msg-own { background: #238636; align-self: flex-end; color: white; }
@@ -85,7 +150,6 @@ CHAT_HTML = """
         <div class="key-section">
             <label style="font-size:13px; font-weight:bold;">Step 1: Enter Shared Secret Encryption Key:</label>
             <input type="password" id="secretKey" placeholder="Type key to encrypt/decrypt messages..." oninput="updateChatDisplay()">
-            <button class="clear-btn" onclick="clearLocalChat()">Wipe Device Storage</button>
         </div>
 
         <div class="chat-box" id="chatBox"></div>
@@ -100,11 +164,11 @@ CHAT_HTML = """
         const currentUsername = "{{ username }}";
         const socket = io({ query: { username: currentUsername } });
         
-        let messageHistory = JSON.parse(localStorage.getItem('permanent_chat_history')) || [];
+        // Load the centralized server historical log injected by Flask
+        let messageHistory = {{ history | tojson }};
 
         window.onload = function() {
             updateChatDisplay();
-            // REQUEST NOTIFICATION PERMISSIONS ON LOAD
             if (Notification.permission !== "granted" && Notification.permission !== "denied") {
                 Notification.requestPermission();
             }
@@ -151,14 +215,6 @@ CHAT_HTML = """
             chatBox.scrollTop = chatBox.scrollHeight;
         }
 
-        function clearLocalChat() {
-            if(confirm("Are you sure you want to permanently erase the encrypted chat backup from this device?")) {
-                localStorage.removeItem('permanent_chat_history');
-                messageHistory = [];
-                updateChatDisplay();
-            }
-        }
-
         function sendMessage() {
             const input = document.getElementById('messageInput');
             const key = document.getElementById('secretKey').value;
@@ -180,13 +236,10 @@ CHAT_HTML = """
             input.value = '';
         }
 
-        // RECEIVE MESSAGE & TRIGGER NOTIFICATION
         socket.on('broadcast_message', function(msg) {
             messageHistory.push(msg);
-            localStorage.setItem('permanent_chat_history', JSON.stringify(messageHistory));
             updateChatDisplay();       
 
-            // ONLY NOTIFY IF THE MESSAGE IS FROM SOMEONE ELSE AND THE TAB IS IN THE BACKGROUND
             if (msg.username !== currentUsername && document.hidden) {
                 if (Notification.permission === "granted") {
                     new Notification(`🔒 New Secure Message`, {
@@ -223,7 +276,9 @@ def login():
 def chat():
     if 'username' not in session:
         return redirect(url_for('login'))
-    return render_template_string(CHAT_HTML, username=session['username'])
+    # Fetch permanent histories from our cloud PostgreSQL instance
+    history = get_chat_history()
+    return render_template_string(CHAT_HTML, username=session['username'], history=history)
 
 @app.route('/logout')
 def logout():
@@ -246,6 +301,9 @@ def handle_disconnect():
 
 @socketio.on('new_message')
 def handle_message(data):
+    # Save the encrypted text safely to the centralized database
+    save_message(data['username'], data['encrypted_text'])
+    # Relay it out to active clients immediately
     emit('broadcast_message', data, broadcast=True)
 
 if __name__ == '__main__':
