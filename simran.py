@@ -2,40 +2,31 @@ import os
 import urllib.parse as urlparse
 from flask import Flask, render_template_string, request, session, redirect, url_for
 from flask_socketio import SocketIO, emit
-import psycopg2
-from psycopg2.extras import RealDictCursor
+import psycopg
+from psycopg.rows import dict_row
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'super-secret-key-change-this-in-production'
 socketio = SocketIO(app, cors_allowed_origins="*")
 
-# --- POSTGRESQL DATABASE SETUP ---
 DATABASE_URL = os.environ.get('DATABASE_URL')
 
 def get_db_connection():
-    # If running locally without the cloud DB variable, fallback or raise error
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL environment variable is missing!")
-    
     url = urlparse.urlparse(DATABASE_URL)
-    dbname = url.path[1:]
-    user = url.username
-    password = url.password
-    host = url.hostname
-    port = url.port
-
-    return psycopg2.connect(
-        dbname=dbname,
-        user=user,
-        password=password,
-        host=host,
-        port=port
+    return psycopg.connect(
+        dbname=url.path[1:],
+        user=url.username,
+        password=url.password,
+        host=url.hostname,
+        port=url.port
     )
 
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
-    # Create tables using robust PostgreSQL syntax
+    # Using SERIAL PRIMARY KEY ensures every message gets a permanent, ordered ID number
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS messages (
             id SERIAL PRIMARY KEY,
@@ -50,37 +41,26 @@ def init_db():
 
 def save_message(username, encrypted_text):
     conn = get_db_connection()
-    cursor = conn.cursor()
+    cursor = conn.cursor(row_factory=dict_row)
+    # INSERT ... RETURNING id, timestamp gives us the exact metadata created by the cloud database
     cursor.execute(
-        'INSERT INTO messages (username, encrypted_text) VALUES (%s, %s)',
+        'INSERT INTO messages (username, encrypted_text) VALUES (%s, %s) RETURNING id, timestamp',
         (username, encrypted_text)
     )
+    new_row = cursor.fetchone()
     conn.commit()
     cursor.close()
     conn.close()
+    return new_row
 
-def get_chat_history():
-    conn = get_db_connection()
-    # RealDictCursor returns rows as python dictionaries automatically
-    cursor = conn.cursor(cursor_factory=RealDictCursor)
-    cursor.execute('SELECT username, encrypted_text FROM messages ORDER BY id ASC')
-    rows = cursor.fetchall()
-    cursor.close()
-    conn.close()
-    return rows
-
-# Initialize the cloud database table on startup
 init_db()
 
-# --- MOCK USERS CONFIGURATION ---
 USERS = {
     "alice": {"answer": "lincoln", "question": "What is your favorite historical city?"},
     "bob": {"answer": "chicago", "question": "What is your favorite historical city?"}
 }
-
 ACTIVE_USERS = {}
 
-# --- HTML TEMPLATES ---
 LOGIN_HTML = """
 <!DOCTYPE html>
 <html>
@@ -164,8 +144,8 @@ CHAT_HTML = """
         const currentUsername = "{{ username }}";
         const socket = io({ query: { username: currentUsername } });
         
-        // Load the centralized server historical log injected by Flask
-        let messageHistory = {{ history | tojson }};
+        // 1. Load data already saved locally on this hardware device
+        let messageHistory = JSON.parse(localStorage.getItem('smart_chat_history')) || [];
 
         window.onload = function() {
             updateChatDisplay();
@@ -173,6 +153,21 @@ CHAT_HTML = """
                 Notification.requestPermission();
             }
         };
+
+        // 2. Once connected, tell the server our highest known message ID
+        socket.on('connect', function() {
+            let lastId = messageHistory.length > 0 ? messageHistory[messageHistory.length - 1].id : 0;
+            socket.emit('request_sync', { last_id: lastId });
+        });
+
+        // 3. Receive ONLY the missing messages from the server
+        socket.on('sync_response', function(newMessages) {
+            if (newMessages.length > 0) {
+                messageHistory = messageHistory.concat(newMessages);
+                localStorage.setItem('smart_chat_history', JSON.stringify(messageHistory));
+                updateChatDisplay();
+            }
+        });
 
         socket.on('update_roster', function(usersList) {
             const roster = document.getElementById('rosterSection');
@@ -237,8 +232,12 @@ CHAT_HTML = """
         }
 
         socket.on('broadcast_message', function(msg) {
-            messageHistory.push(msg);
-            updateChatDisplay();       
+            // Prevent duplicate entries if a broadcast loops
+            if (!messageHistory.some(m => m.id === msg.id)) {
+                messageHistory.push(msg);
+                localStorage.setItem('smart_chat_history', JSON.stringify(messageHistory));
+                updateChatDisplay();       
+            }
 
             if (msg.username !== currentUsername && document.hidden) {
                 if (Notification.permission === "granted") {
@@ -254,38 +253,31 @@ CHAT_HTML = """
 </html>
 """
 
-# --- ROUTES ---
 @app.route('/', methods=['GET', 'POST'])
 def login():
     if 'username' in session:
         return redirect(url_for('chat'))
-        
     if request.method == 'POST':
         username = request.form.get('username', '').strip().lower()
         answer = request.form.get('answer', '').strip().lower()
-        
         if username in USERS and USERS[username]['answer'] == answer:
             session['username'] = username
             return redirect(url_for('chat'))
         else:
             return render_template_string(LOGIN_HTML, error="Access Denied: Invalid Credentials.")
-            
     return render_template_string(LOGIN_HTML, error=None)
 
 @app.route('/chat')
 def chat():
     if 'username' not in session:
         return redirect(url_for('login'))
-    # Fetch permanent histories from our cloud PostgreSQL instance
-    history = get_chat_history()
-    return render_template_string(CHAT_HTML, username=session['username'], history=history)
+    return render_template_string(CHAT_HTML, username=session['username'])
 
 @app.route('/logout')
 def logout():
     session.pop('username', None)
     return redirect(url_for('login'))
 
-# --- WEBSOCKET TRACKING EVENTS ---
 @socketio.on('connect')
 def handle_connect():
     username = request.args.get('username')
@@ -299,12 +291,28 @@ def handle_disconnect():
         del ACTIVE_USERS[request.sid]
         emit('update_roster', list(set(ACTIVE_USERS.values())), broadcast=True)
 
+# NEW: Look up only the rows greater than the client's last_id
+@socketio.on('request_sync')
+def handle_sync(data):
+    last_id = data.get('last_id', 0)
+    conn = get_db_connection()
+    cursor = conn.cursor(row_factory=dict_row)
+    cursor.execute('SELECT id, username, encrypted_text FROM messages WHERE id > %s ORDER BY id ASC', (last_id,))
+    new_messages = cursor.fetchall()
+    cursor.close()
+    conn.close()
+    emit('sync_response', new_messages)
+
 @socketio.on('new_message')
 def handle_message(data):
-    # Save the encrypted text safely to the centralized database
-    save_message(data['username'], data['encrypted_text'])
-    # Relay it out to active clients immediately
-    emit('broadcast_message', data, broadcast=True)
+    # Save message and return the specific metadata dictionary populated with ID
+    meta = save_message(data['username'], data['encrypted_text'])
+    full_message = {
+        "id": meta["id"],
+        "username": data['username'],
+        "encrypted_text": data['encrypted_text']
+    }
+    emit('broadcast_message', full_message, broadcast=True)
 
 if __name__ == '__main__':
     socketio.run(app, debug=True, allow_unsafe_werkzeug=True)
