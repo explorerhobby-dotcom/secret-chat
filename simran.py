@@ -1,5 +1,3 @@
-import os
-import sqlite3
 from flask import Flask, render_template_string, request, session, redirect, url_for
 from flask_socketio import SocketIO, emit
 
@@ -7,48 +5,12 @@ app = Flask(__name__)
 app.config['SECRET_KEY'] = 'super-secret-key-change-this-in-production'
 socketio = SocketIO(app, cors_allowed_origins="*")
 
-# --- DATABASE SETUP ---
-DB_FILE = 'chat.db'
-
-def init_db():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT NOT NULL,
-            encrypted_text TEXT NOT NULL,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
-        )
-    ''')
-    conn.commit()
-    conn.close()
-
-def save_message(username, encrypted_text):
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('INSERT INTO messages (username, encrypted_text) VALUES (?, ?)', (username, encrypted_text))
-    conn.commit()
-    conn.close()
-
-def get_chat_history():
-    conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-    cursor.execute('SELECT username, encrypted_text FROM messages ORDER BY id ASC')
-    rows = cursor.fetchall()
-    conn.close()
-    return [{"username": row[0], "encrypted_text": row[1]} for row in rows]
-
-init_db()
-
 # --- MOCK USERS CONFIGURATION ---
 USERS = {
     "alice": {"answer": "lincoln", "question": "What is your favorite historical city?"},
     "bob": {"answer": "chicago", "question": "What is your favorite historical city?"}
 }
 
-# Global dictionary to track active users in memory
-# Maps socket session IDs to usernames
 ACTIVE_USERS = {}
 
 # --- HTML TEMPLATES ---
@@ -123,7 +85,7 @@ CHAT_HTML = """
         <div class="key-section">
             <label style="font-size:13px; font-weight:bold;">Step 1: Enter Shared Secret Encryption Key:</label>
             <input type="password" id="secretKey" placeholder="Type key to encrypt/decrypt messages..." oninput="updateChatDisplay()">
-            <button class="clear-btn" onclick="clearLocalChat()">Clear Screen</button>
+            <button class="clear-btn" onclick="clearLocalChat()">Wipe Device Storage</button>
         </div>
 
         <div class="chat-box" id="chatBox"></div>
@@ -135,17 +97,19 @@ CHAT_HTML = """
     </div>
 
     <script>
-        // Pass user identity via connection query parameters
         const currentUsername = "{{ username }}";
         const socket = io({ query: { username: currentUsername } });
         
-        let messageHistory = {{ history | tojson }};
+        let messageHistory = JSON.parse(localStorage.getItem('permanent_chat_history')) || [];
 
         window.onload = function() {
             updateChatDisplay();
+            // REQUEST NOTIFICATION PERMISSIONS ON LOAD
+            if (Notification.permission !== "granted" && Notification.permission !== "denied") {
+                Notification.requestPermission();
+            }
         };
 
-        // Listen for active roster updates from the server
         socket.on('update_roster', function(usersList) {
             const roster = document.getElementById('rosterSection');
             let html = "🟢 <b>Active Terminals:</b> ";
@@ -156,13 +120,13 @@ CHAT_HTML = """
         });
 
         function decryptData(cipherText, key) {
-            if (!key) return "🔒 [Encrypted Data - Enter correct key to view]";
+            if (!key) return "🔒 [Encrypted Data]";
             try {
                 let bytes = CryptoJS.AES.decrypt(cipherText, key);
                 let decryptedText = bytes.toString(CryptoJS.enc.Utf8);
-                return decryptedText ? decryptedText : "🔒 [Encrypted Data - Enter correct key to view]";
+                return decryptedText ? decryptedText : "🔒 [Encrypted Data]";
             } catch (e) {
-                return "🔒 [Encrypted Data - Enter correct key to view]";
+                return "🔒 [Encrypted Data]";
             }
         }
 
@@ -188,8 +152,11 @@ CHAT_HTML = """
         }
 
         function clearLocalChat() {
-            messageHistory = []; 
-            updateChatDisplay(); 
+            if(confirm("Are you sure you want to permanently erase the encrypted chat backup from this device?")) {
+                localStorage.removeItem('permanent_chat_history');
+                messageHistory = [];
+                updateChatDisplay();
+            }
         }
 
         function sendMessage() {
@@ -213,9 +180,21 @@ CHAT_HTML = """
             input.value = '';
         }
 
+        // RECEIVE MESSAGE & TRIGGER NOTIFICATION
         socket.on('broadcast_message', function(msg) {
-            messageHistory.push(msg); 
+            messageHistory.push(msg);
+            localStorage.setItem('permanent_chat_history', JSON.stringify(messageHistory));
             updateChatDisplay();       
+
+            // ONLY NOTIFY IF THE MESSAGE IS FROM SOMEONE ELSE AND THE TAB IS IN THE BACKGROUND
+            if (msg.username !== currentUsername && document.hidden) {
+                if (Notification.permission === "granted") {
+                    new Notification(`🔒 New Secure Message`, {
+                        body: `Incoming communication transmission from terminal: ${msg.username}`,
+                        icon: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f512.png"
+                    });
+                }
+            }
         });
     </script>
 </body>
@@ -244,8 +223,7 @@ def login():
 def chat():
     if 'username' not in session:
         return redirect(url_for('login'))
-    history = get_chat_history()
-    return render_template_string(CHAT_HTML, username=session['username'], history=history)
+    return render_template_string(CHAT_HTML, username=session['username'])
 
 @app.route('/logout')
 def logout():
@@ -257,9 +235,7 @@ def logout():
 def handle_connect():
     username = request.args.get('username')
     if username:
-        # Register user session connection ID
         ACTIVE_USERS[request.sid] = username
-        # Send updated unique user list to everyone
         emit('update_roster', list(set(ACTIVE_USERS.values())), broadcast=True)
 
 @socketio.on('disconnect')
@@ -270,7 +246,6 @@ def handle_disconnect():
 
 @socketio.on('new_message')
 def handle_message(data):
-    save_message(data['username'], data['encrypted_text'])
     emit('broadcast_message', data, broadcast=True)
 
 if __name__ == '__main__':
