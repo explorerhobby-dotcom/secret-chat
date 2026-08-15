@@ -1,13 +1,13 @@
 import os
 import urllib.parse as urlparse
-from flask import Flask, render_template_string, request, session, redirect, url_for
+from flask import Flask, render_template_string, request, session, redirect, url_for, Response
 from flask_socketio import SocketIO, emit
 import psycopg
 from psycopg.rows import dict_row
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'super-secret-key-change-this-in-production'
-socketio = SocketIO(app, cors_allowed_origins="*")
+app.config['SESSION_PERMANENT'] = False
 
 DATABASE_URL = os.environ.get('DATABASE_URL')
 
@@ -58,6 +58,30 @@ USERS = {
     "bob": {"answer": "chicago", "question": "What is your favorite historical city?"}
 }
 ACTIVE_USERS = {}
+
+SERVICE_WORKER_JS = """
+self.addEventListener('install', (event) => {
+    self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+    event.waitUntil(self.clients.claim());
+});
+
+self.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'SHOW_NOTIFICATION') {
+        const title = event.data.title || 'Notes Update';
+        const options = {
+            body: event.data.body || 'System note updated in shared workspace.',
+            icon: 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png',
+            badge: 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png',
+            vibrate: [100, 50, 100],
+            data: { dateOfArrival: Date.now() }
+        };
+        event.waitUntil(self.registration.showNotification(title, options));
+    }
+});
+"""
 
 LOGIN_HTML = """
 <!DOCTYPE html>
@@ -115,8 +139,9 @@ CHAT_HTML = """
         .header { background: #1e1e1e; padding: 12px 18px; border-radius: 8px 8px 0 0; border: 1px solid #333; display: flex; justify-content: space-between; align-items: center; }
         .roster-section { background: #121212; padding: 6px 15px; border-left: 1px solid #333; border-right: 1px solid #333; font-size: 12px; color: #888; border-bottom: 1px solid #333;}
         .online-badge { display: inline-block; padding: 2px 8px; background: #444; color: #eee; border-radius: 10px; font-size: 11px; margin-left: 5px; }
-        .key-section { background: #1e1e1e; padding: 12px; border-left: 1px solid #333; border-right: 1px solid #333; display: flex; gap: 10px; align-items: center; }
+        .key-section { background: #1e1e1e; padding: 12px; border-left: 1px solid #333; border-right: 1px solid #333; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
         .key-section input { flex-grow: 1; padding: 8px; background: #2a2a2a; border: 1px solid #444; color: #aaa; border-radius: 4px; font-size: 13px; }
+        .notif-btn { padding: 6px 10px; background: #2a2a2a; border: 1px solid #555; color: #ccc; font-size: 11px; border-radius: 4px; cursor: pointer; }
         .chat-box { background: #181818; border: 1px solid #333; border-top: none; border-bottom: none; flex-grow: 1; overflow-y: auto; padding: 15px; display: flex; flex-direction: column; gap: 10px; }
         .message { padding: 8px 14px; border-radius: 8px; max-width: 75%; word-wrap: break-word; font-size: 14px; }
         .msg-own { background: #2b3e50; align-self: flex-end; color: white; }
@@ -142,6 +167,7 @@ CHAT_HTML = """
         <div class="key-section">
             <label style="font-size:12px; color:#aaa;">View Filter Key:</label>
             <input type="password" id="secretKey" placeholder="Enter filter key to render notes..." oninput="updateChatDisplay()">
+            <button class="notif-btn" id="notifToggle" onclick="enableNotifications()">🔔 Enable Background Alerts</button>
         </div>
 
         <div class="chat-box" id="chatBox"></div>
@@ -156,13 +182,44 @@ CHAT_HTML = """
         const currentUsername = "{{ username }}";
         const socket = io({ query: { username: currentUsername } });
         let messageHistory = JSON.parse(localStorage.getItem('sys_notes_data')) || [];
+        let swRegistration = null;
+
+        // Register background Service Worker
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/sw.js').then(reg => {
+                swRegistration = reg;
+            }).catch(err => console.error('ServiceWorker error:', err));
+        }
 
         window.onload = function() {
             updateChatDisplay();
-            if ("Notification" in window && Notification.permission !== "granted") {
-                Notification.requestPermission();
+            if ('Notification' in window && Notification.permission === 'granted') {
+                const btn = document.getElementById('notifToggle');
+                if (btn) btn.innerText = '🔔 Alerts Active';
             }
         };
+
+        function enableNotifications() {
+            if (!('Notification' in window)) {
+                alert('Notifications are not supported on this browser.');
+                return;
+            }
+            Notification.requestPermission().then(permission => {
+                if (permission === 'granted') {
+                    const btn = document.getElementById('notifToggle');
+                    if (btn) btn.innerText = '🔔 Alerts Active';
+                    if (swRegistration) {
+                        swRegistration.active.postMessage({
+                            type: 'SHOW_NOTIFICATION',
+                            title: 'Background Alerts Enabled',
+                            body: 'You will receive notifications even when the window is closed.'
+                        });
+                    }
+                } else {
+                    alert('Permission denied in browser settings.');
+                }
+            });
+        }
 
         socket.on('connect', function() {
             let lastId = messageHistory.length > 0 ? messageHistory[messageHistory.length - 1].id : 0;
@@ -225,7 +282,7 @@ CHAT_HTML = """
 
             if (!plainText) return;
 
-            // 🚨 PANIC COMMAND: Typing '/hii' instantly wipes local storage
+            // 🚨 PANIC COMMAND: Typing '/hii' wipes local storage
             if (plainText === '/hii') {
                 localStorage.removeItem('sys_notes_data');
                 messageHistory = [];
@@ -258,11 +315,19 @@ CHAT_HTML = """
             }
 
             if (msg.username !== currentUsername) {
-                if ("Notification" in window && Notification.permission === "granted") {
-                    new Notification("Notes Update", {
-                        body: "System note updated in shared workspace.",
-                        icon: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png"
-                    });
+                if ('Notification' in window && Notification.permission === 'granted') {
+                    if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+                        navigator.serviceWorker.controller.postMessage({
+                            type: 'SHOW_NOTIFICATION',
+                            title: 'Notes Update',
+                            body: 'System note updated in shared workspace.'
+                        });
+                    } else {
+                        new Notification("Notes Update", {
+                            body: "System note updated in shared workspace.",
+                            icon: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png"
+                        });
+                    }
                 }
             }
         });
@@ -271,10 +336,15 @@ CHAT_HTML = """
 </html>
 """
 
+@app.route('/sw.js')
+def service_worker():
+    return Response(SERVICE_WORKER_JS, mimetype='application/javascript')
+
 @app.route('/', methods=['GET', 'POST'])
 def login():
-    if 'username' in session:
-        return redirect(url_for('chat'))
+    if request.method == 'GET' and 'force_logout' in request.args:
+        session.clear()
+        
     if request.method == 'POST':
         username = request.form.get('username', '').strip().lower()
         answer = request.form.get('answer', '').strip().lower()
@@ -283,6 +353,10 @@ def login():
             return redirect(url_for('chat'))
         else:
             return render_template_string(LOGIN_HTML, error="Invalid Credentials.")
+            
+    if 'username' in session:
+        return redirect(url_for('chat'))
+
     return render_template_string(LOGIN_HTML, error=None)
 
 @app.route('/chat')
@@ -293,7 +367,7 @@ def chat():
 
 @app.route('/logout')
 def logout():
-    session.pop('username', None)
+    session.clear()
     return redirect(url_for('login'))
 
 @socketio.on('connect')
