@@ -9,6 +9,8 @@ app = Flask(__name__)
 app.config['SECRET_KEY'] = 'super-secret-key-change-this-in-production'
 app.config['SESSION_PERMANENT'] = False
 
+socketio = SocketIO(app)
+
 DATABASE_URL = os.environ.get('DATABASE_URL')
 
 def get_db_connection():
@@ -31,6 +33,7 @@ def init_db():
             id SERIAL PRIMARY KEY,
             username VARCHAR(50) NOT NULL,
             encrypted_text TEXT NOT NULL,
+            status VARCHAR(20) DEFAULT 'sent',
             timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
@@ -42,7 +45,7 @@ def save_message(username, encrypted_text):
     conn = get_db_connection()
     cursor = conn.cursor(row_factory=dict_row)
     cursor.execute(
-        'INSERT INTO messages (username, encrypted_text) VALUES (%s, %s) RETURNING id, timestamp',
+        'INSERT INTO messages (username, encrypted_text, status) VALUES (%s, %s, \'sent\') RETURNING id, status, TO_CHAR(timestamp, \'HH12:MI AM\') as formatted_time',
         (username, encrypted_text)
     )
     new_row = cursor.fetchone()
@@ -51,32 +54,36 @@ def save_message(username, encrypted_text):
     conn.close()
     return new_row
 
+def update_message_status(msg_ids, status):
+    if not msg_ids:
+        return
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        'UPDATE messages SET status = %s WHERE id = ANY(%s)',
+        (status, msg_ids)
+    )
+    conn.commit()
+    cursor.close()
+    conn.close()
+
 init_db()
 
 USERS = {
-    "alice": {"answer": "lincoln", "question": "What is your favorite historical city?"},
-    "bob": {"answer": "chicago", "question": "What is your favorite historical city?"}
+    "alice": {"answer": "lincoln"},
+    "bob": {"answer": "chicago"}
 }
 ACTIVE_USERS = {}
 
 SERVICE_WORKER_JS = """
-self.addEventListener('install', (event) => {
-    self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-    event.waitUntil(self.clients.claim());
-});
-
+self.addEventListener('install', (event) => self.skipWaiting());
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener('message', (event) => {
     if (event.data && event.data.type === 'SHOW_NOTIFICATION') {
-        const title = event.data.title || 'Notes Update';
+        const title = event.data.title || 'Workspace Update';
         const options = {
-            body: event.data.body || 'System note updated in shared workspace.',
-            icon: 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png',
-            badge: 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png',
-            vibrate: [100, 50, 100],
-            data: { dateOfArrival: Date.now() }
+            body: event.data.body || 'New entry synced.',
+            icon: 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png'
         };
         event.waitUntil(self.registration.showNotification(title, options));
     }
@@ -87,31 +94,22 @@ LOGIN_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Quick Notes</title>
-    <meta name="robots" content="noindex, nofollow, noarchive">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta name="mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <meta name="apple-mobile-web-app-title" content="Notes">
-    <link rel="apple-touch-icon" href="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png">
+    <title>Workspace Notes</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
-        body { background-color: #121212; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
-        .login-card { background: #1e1e1e; padding: 30px; border-radius: 12px; border: 1px solid #333; width: 320px; box-shadow: 0 4px 20px rgba(0,0,0,0.4); }
-        h2 { color: #ffffff; margin-top: 0; text-align: center; font-size: 20px; font-weight: 500; }
-        input { width: 100%; padding: 12px; margin: 10px 0; background: #2a2a2a; border: 1px solid #444; color: white; border-radius: 6px; box-sizing: border-box; font-size: 14px; }
-        button { width: 100%; padding: 12px; background: #333333; border: 1px solid #555; color: white; font-weight: bold; border-radius: 6px; cursor: pointer; margin-top: 10px; font-size: 14px; }
-        button:hover { background: #444444; }
-        .error { color: #ff6b6b; text-align: center; font-size: 13px; margin-bottom: 10px; }
+        body { background: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        .card { background: #1e293b; padding: 30px; border-radius: 12px; border: 1px solid #334155; width: 300px; }
+        input, button { width: 100%; padding: 10px; margin-top: 10px; border-radius: 6px; box-sizing: border-box; }
+        input { background: #0f172a; border: 1px solid #475569; color: white; }
+        button { background: #3b82f6; border: none; color: white; font-weight: bold; cursor: pointer; }
     </style>
 </head>
 <body>
-    <div class="login-card">
-        <h2>📝 System Notes</h2>
-        {% if error %}<div class="error">{{ error }}</div>{% endif %}
+    <div class="card">
+        <h3 style="margin-top:0; text-align:center;">📂 Workspace Access</h3>
         <form method="POST">
-            <input type="text" name="username" placeholder="Workspace ID" required autocomplete="off">
-            <input type="password" name="answer" placeholder="Access Passcode" required>
+            <input type="text" name="username" placeholder="Workspace ID" required>
+            <input type="password" name="answer" placeholder="Passcode" required>
             <button type="submit">Open Workspace</button>
         </form>
     </div>
@@ -123,222 +121,168 @@ CHAT_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Quick Notes</title>
-    <meta name="robots" content="noindex, nofollow, noarchive">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <meta name="mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-capable" content="yes">
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-    <meta name="apple-mobile-web-app-title" content="Notes">
-    <link rel="apple-touch-icon" href="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png">
+    <title>Workspace Notes</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
     <style>
-        body { background-color: #121212; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 15px; display: flex; flex-direction: column; height: 95vh; box-sizing: border-box; }
-        .container { max-width: 800px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; flex-grow: 1; }
-        .header { background: #1e1e1e; padding: 12px 18px; border-radius: 8px 8px 0 0; border: 1px solid #333; display: flex; justify-content: space-between; align-items: center; }
-        .roster-section { background: #121212; padding: 6px 15px; border-left: 1px solid #333; border-right: 1px solid #333; font-size: 12px; color: #888; border-bottom: 1px solid #333;}
-        .online-badge { display: inline-block; padding: 2px 8px; background: #444; color: #eee; border-radius: 10px; font-size: 11px; margin-left: 5px; }
-        .key-section { background: #1e1e1e; padding: 12px; border-left: 1px solid #333; border-right: 1px solid #333; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-        .key-section input { flex-grow: 1; padding: 8px; background: #2a2a2a; border: 1px solid #444; color: #aaa; border-radius: 4px; font-size: 13px; }
-        .notif-btn { padding: 6px 10px; background: #2a2a2a; border: 1px solid #555; color: #ccc; font-size: 11px; border-radius: 4px; cursor: pointer; }
-        .chat-box { background: #181818; border: 1px solid #333; border-top: none; border-bottom: none; flex-grow: 1; overflow-y: auto; padding: 15px; display: flex; flex-direction: column; gap: 10px; }
-        .message { padding: 8px 14px; border-radius: 8px; max-width: 75%; word-wrap: break-word; font-size: 14px; }
-        .msg-own { background: #2b3e50; align-self: flex-end; color: white; }
-        .msg-other { background: #2a2a2a; align-self: flex-start; color: #ddd; }
-        .meta { font-size: 10px; opacity: 0.6; margin-bottom: 3px; font-weight: 500; }
-        .input-section { background: #1e1e1e; padding: 12px; border-radius: 0 0 8px 8px; border: 1px solid #333; display: flex; gap: 10px; }
-        .input-section input { flex-grow: 1; padding: 10px; background: #2a2a2a; border: 1px solid #444; color: white; border-radius: 4px; }
-        .input-section button { padding: 10px 18px; background: #3a3a3a; border: 1px solid #555; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; }
-        .logout-btn { color: #888; text-decoration: none; font-size: 13px; }
+        body { background-color: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; margin: 0; padding: 16px; display: flex; flex-direction: column; height: 95vh; box-sizing: border-box; }
+        .container { max-width: 850px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; flex-grow: 1; background: #1e293b; border-radius: 12px; border: 1px solid #334155; overflow: hidden; }
+        .header { background: #0f172a; padding: 12px 20px; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; align-items: center; font-size: 14px; }
+        .roster { background: #1e293b; padding: 8px 20px; border-bottom: 1px solid #334155; font-size: 12px; color: #94a3b8; display: flex; gap: 8px; align-items: center; }
+        .badge { background: #334155; color: #38bdf8; padding: 2px 8px; border-radius: 10px; font-size: 11px; }
+        .key-bar { background: #1e293b; padding: 10px 20px; border-bottom: 1px solid #334155; display: flex; gap: 10px; }
+        .key-bar input { flex-grow: 1; padding: 8px; background: #0f172a; border: 1px solid #475569; color: white; border-radius: 6px; }
+        .chat-box { background: #0f172a; flex-grow: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 10px; }
+        .msg { padding: 10px 14px; border-radius: 10px; max-width: 70%; font-size: 14px; word-wrap: break-word; }
+        .own { background: #1e40af; align-self: flex-end; color: #eff6ff; }
+        .other { background: #334155; align-self: flex-start; color: #f1f5f9; }
+        .footer-meta { font-size: 10px; opacity: 0.7; margin-top: 4px; display: flex; justify-content: flex-end; align-items: center; gap: 4px; }
+        .status-sent { color: #94a3b8; }
+        .status-delivered { color: #cbd5e1; }
+        .status-seen { color: #60a5fa; font-weight: bold; }
+        .input-bar { background: #0f172a; padding: 12px 20px; border-top: 1px solid #334155; display: flex; gap: 10px; }
+        .input-bar input { flex-grow: 1; padding: 10px; background: #1e293b; border: 1px solid #475569; color: white; border-radius: 6px; }
+        .input-bar button { padding: 10px 18px; background: #2563eb; border: none; color: white; font-weight: bold; border-radius: 6px; cursor: pointer; }
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h3 style="margin:0; font-size:16px; font-weight:500;">Note Workspace: <span style="color:#aaa;">{{ username }}</span></h3>
-            <a href="{{ url_for('logout') }}" class="logout-btn">Close</a>
+            <div>📋 <b>Log Workspace:</b> <span style="color:#38bdf8;">{{ username }}</span></div>
+            <a href="{{ url_for('logout') }}" style="color:#94a3b8; text-decoration:none;">Exit</a>
         </div>
-        
-        <div class="roster-section" id="rosterSection">
-            Status: Connecting to sync server...
-        </div>
-        
-        <div class="key-section">
-            <label style="font-size:12px; color:#aaa;">View Filter Key:</label>
-            <input type="password" id="secretKey" placeholder="Enter filter key to render notes..." oninput="updateChatDisplay()">
-            <button class="notif-btn" id="notifToggle" onclick="enableNotifications()">🔔 Enable Background Alerts</button>
+
+        <div class="roster" id="roster">Connecting...</div>
+
+        <div class="key-bar">
+            <input type="password" id="secretKey" placeholder="Enter key to decrypt logs..." oninput="renderLogs()">
         </div>
 
         <div class="chat-box" id="chatBox"></div>
 
-        <div class="input-section">
-            <input type="text" id="messageInput" placeholder="Add a quick note entry..." autocomplete="off">
-            <button onclick="sendMessage()">Save Note</button>
+        <div class="input-bar">
+            <input type="text" id="msgInput" placeholder="Add entry to log..." autocomplete="off">
+            <button onclick="sendEntry()">Save</button>
         </div>
     </div>
 
     <script>
-        const currentUsername = "{{ username }}";
-        const socket = io({ query: { username: currentUsername } });
-        let messageHistory = JSON.parse(localStorage.getItem('sys_notes_data')) || [];
-        let swRegistration = null;
+        const user = "{{ username }}";
+        const socket = io({ query: { username: user } });
+        let logs = JSON.parse(localStorage.getItem('sys_notes_v2')) || [];
 
-        const DECOY_NOTES = [
-            "📝 Auto-sync complete. Cache refreshed.",
-            "📌 Meeting highlights saved to cloud backup.",
-            "⚙️ System maintenance scheduled for Sunday 02:00 UTC.",
-            "📋 Checklist item updated by workspace manager.",
-            "🔍 Index optimized. 12 files categorized.",
-            "💾 Draft note saved to local storage."
+        const DECOYS = [
+            "📝 Auto-sync complete. System cache refreshed.",
+            "📌 Sprint review highlights saved to storage.",
+            "⚙️ Database maintenance schedule active.",
+            "📋 Task checklist item updated by admin."
         ];
 
-        if ('serviceWorker' in navigator) {
-            navigator.serviceWorker.register('/sw.js').then(reg => {
-                swRegistration = reg;
-            }).catch(err => console.error('ServiceWorker error:', err));
-        }
-
-        window.onload = function() {
-            updateChatDisplay();
-            if ('Notification' in window && Notification.permission === 'granted') {
-                const btn = document.getElementById('notifToggle');
-                if (btn) btn.innerText = '🔔 Alerts Active';
-            }
-        };
-
-        function enableNotifications() {
-            if (!('Notification' in window)) {
-                alert('Notifications are not supported on this browser.');
-                return;
-            }
-            Notification.requestPermission().then(permission => {
-                if (permission === 'granted') {
-                    const btn = document.getElementById('notifToggle');
-                    if (btn) btn.innerText = '🔔 Alerts Active';
-                    if (swRegistration && swRegistration.active) {
-                        swRegistration.active.postMessage({
-                            type: 'SHOW_NOTIFICATION',
-                            title: 'Background Alerts Enabled',
-                            body: 'You will receive notifications even when the window is closed.'
-                        });
-                    }
-                } else {
-                    alert('Permission denied in browser settings.');
-                }
-            });
-        }
-
-        socket.on('connect', function() {
-            let lastId = messageHistory.length > 0 ? messageHistory[messageHistory.length - 1].id : 0;
+        socket.on('connect', () => {
+            let lastId = logs.length > 0 ? logs[logs.length - 1].id : 0;
             socket.emit('request_sync', { last_id: lastId });
         });
 
-        socket.on('sync_response', function(newMessages) {
-            if (newMessages.length > 0) {
-                messageHistory = messageHistory.concat(newMessages);
-                localStorage.setItem('sys_notes_data', JSON.stringify(messageHistory));
-                updateChatDisplay();
+        socket.on('sync_response', (data) => {
+            if (data.length > 0) {
+                logs = logs.concat(data);
+                localStorage.setItem('sys_notes_v2', JSON.stringify(logs));
+                renderLogs();
+                checkUnread();
             }
         });
 
-        socket.on('update_roster', function(usersList) {
-            const roster = document.getElementById('rosterSection');
-            let html = "Active Editors: ";
-            usersList.forEach(user => {
-                html += `<span class="online-badge">${user}</span> `;
+        socket.on('update_roster', (users) => {
+            document.getElementById('roster').innerHTML = "Active Session Editors: " + 
+                users.map(u => `<span class="badge">● ${u}</span>`).join(' ');
+        });
+
+        socket.on('status_updated', (data) => {
+            logs.forEach(msg => {
+                if (data.msg_ids.includes(msg.id)) {
+                    msg.status = data.status;
+                }
             });
-            roster.innerHTML = html;
+            localStorage.setItem('sys_notes_v2', JSON.stringify(logs));
+            renderLogs();
         });
 
-        function decryptData(cipherText, key, index) {
-            if (!key) {
-                return DECOY_NOTES[index % DECOY_NOTES.length];
-            }
-            try {
-                let bytes = CryptoJS.AES.decrypt(cipherText, key);
-                let decryptedText = bytes.toString(CryptoJS.enc.Utf8);
-                return decryptedText ? decryptedText : DECOY_NOTES[index % DECOY_NOTES.length];
-            } catch (e) {
-                return DECOY_NOTES[index % DECOY_NOTES.length];
+        function checkUnread() {
+            let unreadIds = logs
+                .filter(m => m.username !== user && m.status !== 'seen')
+                .map(m => m.id);
+
+            if (unreadIds.length > 0) {
+                socket.emit('mark_seen', { msg_ids: unreadIds });
             }
         }
 
-        function updateChatDisplay() {
-            const chatBox = document.getElementById('chatBox');
-            const key = document.getElementById('secretKey').value;
-            chatBox.innerHTML = ''; 
+        function decrypt(cipher, key, idx) {
+            if (!key) return DECOYS[idx % DECOYS.length];
+            try {
+                let bytes = CryptoJS.AES.decrypt(cipher, key);
+                let text = bytes.toString(CryptoJS.enc.Utf8);
+                return text ? `🔒 ${text}` : DECOYS[idx % DECOYS.length];
+            } catch (e) {
+                return DECOYS[idx % DECOYS.length];
+            }
+        }
 
-            messageHistory.forEach((msg, idx) => {
-                const msgDiv = document.createElement('div');
-                msgDiv.classList.add('message');
-                if (msg.username === currentUsername) {
-                    msgDiv.classList.add('msg-own');
-                } else {
-                    msgDiv.classList.add('msg-other');
+        function renderLogs() {
+            const box = document.getElementById('chatBox');
+            const key = document.getElementById('secretKey').value;
+            box.innerHTML = '';
+
+            logs.forEach((msg, idx) => {
+                const div = document.createElement('div');
+                const isOwn = msg.username === user;
+                div.className = `msg ${isOwn ? 'own' : 'other'}`;
+
+                let content = decrypt(msg.encrypted_text, key, idx);
+                let statusHtml = '';
+
+                if (isOwn) {
+                    if (msg.status === 'seen') {
+                        statusHtml = `<span class="status-seen" title="Seen">✓✓</span>`;
+                    } else if (msg.status === 'delivered') {
+                        statusHtml = `<span class="status-delivered" title="Delivered">✓✓</span>`;
+                    } else {
+                        statusHtml = `<span class="status-sent" title="Sent">✓</span>`;
+                    }
                 }
 
-                let displayedText = decryptData(msg.encrypted_text, key, idx);
-                msgDiv.innerHTML = `<div class="meta">${msg.username}</div><div>${displayedText}</div>`;
-                chatBox.appendChild(msgDiv);
+                div.innerHTML = `
+                    <div>${content}</div>
+                    <div class="footer-meta">
+                        <span>${msg.formatted_time || ''}</span>
+                        ${statusHtml}
+                    </div>
+                `;
+                box.appendChild(div);
             });
-            chatBox.scrollTop = chatBox.scrollHeight;
+            box.scrollTop = box.scrollHeight;
         }
 
-        function sendMessage() {
-            const input = document.getElementById('messageInput');
+        function sendEntry() {
+            const input = document.getElementById('msgInput');
             const key = document.getElementById('secretKey').value;
-            const plainText = input.value.trim();
+            const text = input.value.trim();
 
-            if (!plainText) return;
+            if (!text) return;
+            if (!key) { alert("Key required to format log."); return; }
 
-            // 🚨 PANIC COMMAND: Typing '/hii' wipes local storage
-            if (plainText === '/hii') {
-                localStorage.removeItem('sys_notes_data');
-                messageHistory = [];
-                document.getElementById('secretKey').value = '';
-                input.value = '';
-                updateChatDisplay();
-                return;
-            }
-
-            if (!key) {
-                alert("Please enter a View Filter Key first!");
-                return;
-            }
-
-            let cipherText = CryptoJS.AES.encrypt(plainText, key).toString();
-
-            socket.emit('new_message', {
-                username: currentUsername,
-                encrypted_text: cipherText
-            });
-
+            let cipherText = CryptoJS.AES.encrypt(text, key).toString();
+            socket.emit('new_message', { username: user, encrypted_text: cipherText });
             input.value = '';
         }
 
-        socket.on('broadcast_message', function(msg) {
-            if (!messageHistory.some(m => m.id === msg.id)) {
-                messageHistory.push(msg);
-                localStorage.setItem('sys_notes_data', JSON.stringify(messageHistory));
-                updateChatDisplay();       
-            }
-
-            if (msg.username !== currentUsername) {
-                if ('Notification' in window && Notification.permission === 'granted') {
-                    if (navigator.serviceWorker && navigator.serviceWorker.controller) {
-                        navigator.serviceWorker.controller.postMessage({
-                            type: 'SHOW_NOTIFICATION',
-                            title: 'Notes Update',
-                            body: 'System note updated in shared workspace.'
-                        });
-                    } else {
-                        new Notification("Notes Update", {
-                            body: "System note updated in shared workspace.",
-                            icon: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png"
-                        });
-                    }
-                }
+        socket.on('broadcast_message', (msg) => {
+            if (!logs.some(m => m.id === msg.id)) {
+                logs.push(msg);
+                localStorage.setItem('sys_notes_v2', JSON.stringify(logs));
+                renderLogs();
+                checkUnread();
             }
         });
     </script>
@@ -352,22 +296,13 @@ def service_worker():
 
 @app.route('/', methods=['GET', 'POST'])
 def login():
-    if request.method == 'GET' and 'force_logout' in request.args:
-        session.clear()
-        
     if request.method == 'POST':
         username = request.form.get('username', '').strip().lower()
         answer = request.form.get('answer', '').strip().lower()
         if username in USERS and USERS[username]['answer'] == answer:
             session['username'] = username
             return redirect(url_for('chat'))
-        else:
-            return render_template_string(LOGIN_HTML, error="Invalid Credentials.")
-            
-    if 'username' in session:
-        return redirect(url_for('chat'))
-
-    return render_template_string(LOGIN_HTML, error=None)
+    return render_template_string(LOGIN_HTML)
 
 @app.route('/chat')
 def chat():
@@ -398,19 +333,46 @@ def handle_sync(data):
     last_id = data.get('last_id', 0)
     conn = get_db_connection()
     cursor = conn.cursor(row_factory=dict_row)
-    cursor.execute('SELECT id, username, encrypted_text FROM messages WHERE id > %s ORDER BY id ASC', (last_id,))
+    cursor.execute('SELECT id, username, encrypted_text, status, TO_CHAR(timestamp, \'HH12:MI AM\') as formatted_time FROM messages WHERE id > %s ORDER BY id ASC', (last_id,))
     new_messages = cursor.fetchall()
+    
+    # Mark messages delivered if recipient connected
+    delivered_ids = [m['id'] for m in new_messages if m['username'] != request.args.get('username') and m['status'] == 'sent']
+    if delivered_ids:
+        update_message_status(delivered_ids, 'delivered')
+        emit('status_updated', {'msg_ids': delivered_ids, 'status': 'delivered'}, broadcast=True)
+        for m in new_messages:
+            if m['id'] in delivered_ids:
+                m['status'] = 'delivered'
+
     cursor.close()
     conn.close()
     emit('sync_response', new_messages)
 
+@socketio.on('mark_seen')
+def handle_mark_seen(data):
+    msg_ids = data.get('msg_ids', [])
+    if msg_ids:
+        update_message_status(msg_ids, 'seen')
+        emit('status_updated', {'msg_ids': msg_ids, 'status': 'seen'}, broadcast=True)
+
 @socketio.on('new_message')
 def handle_message(data):
     meta = save_message(data['username'], data['encrypted_text'])
+    
+    # Check if other users online to instantly deliver
+    recipients_online = any(u != data['username'] for u in ACTIVE_USERS.values())
+    initial_status = 'delivered' if recipients_online else 'sent'
+    
+    if recipients_online:
+        update_message_status([meta['id']], 'delivered')
+        
     full_message = {
         "id": meta["id"],
         "username": data['username'],
-        "encrypted_text": data['encrypted_text']
+        "encrypted_text": data['encrypted_text'],
+        "status": initial_status,
+        "formatted_time": meta["formatted_time"]
     }
     emit('broadcast_message', full_message, broadcast=True)
 
