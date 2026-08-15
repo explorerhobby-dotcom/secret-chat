@@ -28,7 +28,6 @@ def get_db_connection():
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
-    # 1. Create table if missing
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS messages (
             id SERIAL PRIMARY KEY,
@@ -38,8 +37,6 @@ def init_db():
             timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
-    
-    # 2. Auto-migrate table if status column is missing
     cursor.execute('''
         DO $$ 
         BEGIN 
@@ -94,9 +91,9 @@ self.addEventListener('install', (event) => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener('message', (event) => {
     if (event.data && event.data.type === 'SHOW_NOTIFICATION') {
-        const title = event.data.title || 'Workspace Update';
+        const title = event.data.title || 'New Message';
         const options = {
-            body: event.data.body || 'New entry synced.',
+            body: event.data.body || 'You have received a new entry.',
             icon: 'https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png'
         };
         event.waitUntil(self.registration.showNotification(title, options));
@@ -111,11 +108,12 @@ LOGIN_HTML = """
     <title>Workspace Notes</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
-        body { background: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
-        .card { background: #1e293b; padding: 30px; border-radius: 12px; border: 1px solid #334155; width: 300px; }
-        input, button { width: 100%; padding: 10px; margin-top: 10px; border-radius: 6px; box-sizing: border-box; }
-        input { background: #0f172a; border: 1px solid #475569; color: white; }
-        button { background: #3b82f6; border: none; color: white; font-weight: bold; cursor: pointer; }
+        body { background: #0b0f19; color: #e2e8f0; font-family: system-ui, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        .card { background: #151e2e; padding: 30px; border-radius: 12px; border: 1px solid #2a3749; width: 300px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
+        input, button { width: 100%; padding: 12px; margin-top: 10px; border-radius: 8px; box-sizing: border-box; font-size: 14px; }
+        input { background: #0b0f19; border: 1px solid #334155; color: white; }
+        button { background: #2563eb; border: none; color: white; font-weight: bold; cursor: pointer; }
+        button:hover { background: #1d4ed8; }
     </style>
 </head>
 <body>
@@ -140,37 +138,48 @@ CHAT_HTML = """
     <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
     <style>
-        body { background-color: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; margin: 0; padding: 16px; display: flex; flex-direction: column; height: 95vh; box-sizing: border-box; }
-        .container { max-width: 850px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; flex-grow: 1; background: #1e293b; border-radius: 12px; border: 1px solid #334155; overflow: hidden; }
-        .header { background: #0f172a; padding: 12px 20px; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; align-items: center; font-size: 14px; }
-        .roster { background: #1e293b; padding: 8px 20px; border-bottom: 1px solid #334155; font-size: 12px; color: #94a3b8; display: flex; gap: 8px; align-items: center; }
-        .badge { background: #334155; color: #38bdf8; padding: 2px 8px; border-radius: 10px; font-size: 11px; }
-        .key-bar { background: #1e293b; padding: 10px 20px; border-bottom: 1px solid #334155; display: flex; gap: 10px; }
-        .key-bar input { flex-grow: 1; padding: 8px; background: #0f172a; border: 1px solid #475569; color: white; border-radius: 6px; }
-        .chat-box { background: #0f172a; flex-grow: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 10px; }
-        .msg { padding: 10px 14px; border-radius: 10px; max-width: 70%; font-size: 14px; word-wrap: break-word; }
-        .own { background: #1e40af; align-self: flex-end; color: #eff6ff; }
-        .other { background: #334155; align-self: flex-start; color: #f1f5f9; }
-        .footer-meta { font-size: 10px; opacity: 0.7; margin-top: 4px; display: flex; justify-content: flex-end; align-items: center; gap: 4px; }
-        .status-sent { color: #94a3b8; }
-        .status-delivered { color: #cbd5e1; }
-        .status-seen { color: #60a5fa; font-weight: bold; }
-        .input-bar { background: #0f172a; padding: 12px 20px; border-top: 1px solid #334155; display: flex; gap: 10px; }
-        .input-bar input { flex-grow: 1; padding: 10px; background: #1e293b; border: 1px solid #475569; color: white; border-radius: 6px; }
-        .input-bar button { padding: 10px 18px; background: #2563eb; border: none; color: white; font-weight: bold; border-radius: 6px; cursor: pointer; }
+        body { background-color: #090d16; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 16px; display: flex; flex-direction: column; height: 95vh; box-sizing: border-box; }
+        .container { max-width: 850px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; flex-grow: 1; background: #111827; border-radius: 12px; border: 1px solid #1f2937; overflow: hidden; box-shadow: 0 12px 30px rgba(0,0,0,0.6); }
+        .header { background: #0b0f19; padding: 14px 20px; border-bottom: 1px solid #1f2937; display: flex; justify-content: space-between; align-items: center; font-size: 14px; }
+        .roster { background: #111827; padding: 8px 20px; border-bottom: 1px solid #1f2937; font-size: 12px; color: #9ca3af; display: flex; gap: 8px; align-items: center; }
+        .badge { background: #1f2937; color: #38bdf8; padding: 2px 10px; border-radius: 12px; font-size: 11px; font-weight: 600; }
+        .key-bar { background: #111827; padding: 10px 20px; border-bottom: 1px solid #1f2937; display: flex; gap: 10px; align-items: center; }
+        .key-bar input { flex-grow: 1; padding: 8px 12px; background: #0b0f19; border: 1px solid #374151; color: white; border-radius: 6px; font-size: 13px; }
+        .notif-btn { padding: 6px 12px; background: #1f2937; border: 1px solid #374151; color: #38bdf8; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
+        .chat-box { background: #090d16; flex-grow: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+        
+        /* High-Contrast Message Blobs */
+        .msg { padding: 12px 16px; border-radius: 14px; max-width: 72%; font-size: 14px; word-wrap: break-word; line-height: 1.4; box-shadow: 0 2px 5px rgba(0,0,0,0.3); }
+        .own { background: #2563eb; align-self: flex-end; color: #ffffff; border-bottom-right-radius: 2px; }
+        .other { background: #1f2937; align-self: flex-start; color: #f3f4f6; border-bottom-left-radius: 2px; border: 1px solid #374151; }
+        
+        .footer-meta { font-size: 11px; opacity: 0.9; margin-top: 6px; display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
+        .time-text { color: rgba(255, 255, 255, 0.7); }
+        
+        /* High-Visibility Status Ticks */
+        .status-pill { background: rgba(0, 0, 0, 0.35); padding: 2px 6px; border-radius: 4px; font-weight: 900; letter-spacing: 1px; }
+        .status-sent { color: #9ca3af; }
+        .status-delivered { color: #facc15; } /* Bright Yellow */
+        .status-seen { color: #4ade80; } /* Neon Green */
+
+        .input-bar { background: #0b0f19; padding: 14px 20px; border-top: 1px solid #1f2937; display: flex; gap: 10px; }
+        .input-bar input { flex-grow: 1; padding: 10px 14px; background: #111827; border: 1px solid #374151; color: white; border-radius: 8px; font-size: 14px; }
+        .input-bar button { padding: 10px 20px; background: #2563eb; border: none; color: white; font-weight: bold; border-radius: 8px; cursor: pointer; }
+        .input-bar button:hover { background: #1d4ed8; }
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <div>📋 <b>Log Workspace:</b> <span style="color:#38bdf8;">{{ username }}</span></div>
-            <a href="{{ url_for('logout') }}" style="color:#94a3b8; text-decoration:none;">Exit</a>
+            <div>📋 <b>Workspace Log:</b> <span style="color:#38bdf8;">{{ username }}</span></div>
+            <a href="{{ url_for('logout') }}" style="color:#9ca3af; text-decoration:none;">Exit</a>
         </div>
 
-        <div class="roster" id="roster">Connecting...</div>
+        <div class="roster" id="roster">Connecting to sync stream...</div>
 
         <div class="key-bar">
             <input type="password" id="secretKey" placeholder="Enter key to decrypt logs..." oninput="renderLogs()">
+            <button class="notif-btn" onclick="enableNotifications()">🔔 Enable Alerts</button>
         </div>
 
         <div class="chat-box" id="chatBox"></div>
@@ -184,14 +193,36 @@ CHAT_HTML = """
     <script>
         const user = "{{ username }}";
         const socket = io({ query: { username: user } });
-        let logs = JSON.parse(localStorage.getItem('sys_notes_v2')) || [];
+        let logs = JSON.parse(localStorage.getItem('sys_notes_v3')) || [];
 
         const DECOYS = [
-            "📝 Auto-sync complete. System cache refreshed.",
-            "📌 Sprint review highlights saved to storage.",
-            "⚙️ Database maintenance schedule active.",
-            "📋 Task checklist item updated by admin."
+            "Auto-sync complete. System cache refreshed.",
+            "Sprint review highlights saved to storage.",
+            "Database maintenance schedule active.",
+            "Task checklist item updated by admin."
         ];
+
+        window.onload = function() {
+            renderLogs();
+            if ("Notification" in window && Notification.permission === "granted") {
+                document.querySelector('.notif-btn').innerText = "🔔 Alerts Active";
+            }
+        };
+
+        function enableNotifications() {
+            if (!("Notification" in window)) {
+                alert("This browser does not support desktop notifications.");
+                return;
+            }
+            Notification.requestPermission().then(permission => {
+                if (permission === "granted") {
+                    document.querySelector('.notif-btn').innerText = "🔔 Alerts Active";
+                    new Notification("Workspace Alerts Enabled", {
+                        body: "You will now receive desktop notifications for new entries."
+                    });
+                }
+            });
+        }
 
         socket.on('connect', () => {
             let lastId = logs.length > 0 ? logs[logs.length - 1].id : 0;
@@ -201,7 +232,7 @@ CHAT_HTML = """
         socket.on('sync_response', (data) => {
             if (data.length > 0) {
                 logs = logs.concat(data);
-                localStorage.setItem('sys_notes_v2', JSON.stringify(logs));
+                localStorage.setItem('sys_notes_v3', JSON.stringify(logs));
                 renderLogs();
                 checkUnread();
             }
@@ -218,7 +249,7 @@ CHAT_HTML = """
                     msg.status = data.status;
                 }
             });
-            localStorage.setItem('sys_notes_v2', JSON.stringify(logs));
+            localStorage.setItem('sys_notes_v3', JSON.stringify(logs));
             renderLogs();
         });
 
@@ -237,7 +268,7 @@ CHAT_HTML = """
             try {
                 let bytes = CryptoJS.AES.decrypt(cipher, key);
                 let text = bytes.toString(CryptoJS.enc.Utf8);
-                return text ? `🔒 ${text}` : DECOYS[idx % DECOYS.length];
+                return text ? text : DECOYS[idx % DECOYS.length];
             } catch (e) {
                 return DECOYS[idx % DECOYS.length];
             }
@@ -258,18 +289,18 @@ CHAT_HTML = """
 
                 if (isOwn) {
                     if (msg.status === 'seen') {
-                        statusHtml = `<span class="status-seen" title="Seen">✓✓</span>`;
+                        statusHtml = `<span class="status-pill status-seen" title="Seen">✓✓</span>`;
                     } else if (msg.status === 'delivered') {
-                        statusHtml = `<span class="status-delivered" title="Delivered">✓✓</span>`;
+                        statusHtml = `<span class="status-pill status-delivered" title="Delivered">✓✓</span>`;
                     } else {
-                        statusHtml = `<span class="status-sent" title="Sent">✓</span>`;
+                        statusHtml = `<span class="status-pill status-sent" title="Sent">✓</span>`;
                     }
                 }
 
                 div.innerHTML = `
                     <div>${content}</div>
                     <div class="footer-meta">
-                        <span>${msg.formatted_time || ''}</span>
+                        <span class="time-text">${msg.formatted_time || ''}</span>
                         ${statusHtml}
                     </div>
                 `;
@@ -286,7 +317,7 @@ CHAT_HTML = """
             if (!text) return;
 
             if (text === '/hii') {
-                localStorage.removeItem('sys_notes_v2');
+                localStorage.removeItem('sys_notes_v3');
                 logs = [];
                 document.getElementById('secretKey').value = '';
                 input.value = '';
@@ -304,9 +335,16 @@ CHAT_HTML = """
         socket.on('broadcast_message', (msg) => {
             if (!logs.some(m => m.id === msg.id)) {
                 logs.push(msg);
-                localStorage.setItem('sys_notes_v2', JSON.stringify(logs));
+                localStorage.setItem('sys_notes_v3', JSON.stringify(logs));
                 renderLogs();
                 checkUnread();
+
+                if (msg.username !== user && Notification.permission === "granted") {
+                    new Notification("New Workspace Entry", {
+                        body: `New message received from @${msg.username}`,
+                        icon: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png"
+                    });
+                }
             }
         });
     </script>
