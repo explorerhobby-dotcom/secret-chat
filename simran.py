@@ -9,7 +9,7 @@ app = Flask(__name__)
 app.config['SECRET_KEY'] = 'super-secret-key-change-this-in-production'
 app.config['SESSION_PERMANENT'] = False
 
-socketio = SocketIO(app, cors_allowed_origins="*", ping_timeout=60, ping_interval=25)
+socketio = SocketIO(app)
 
 DATABASE_URL = os.environ.get('DATABASE_URL')
 
@@ -34,7 +34,7 @@ def init_db():
             username VARCHAR(50) NOT NULL,
             encrypted_text TEXT NOT NULL,
             status VARCHAR(20) DEFAULT 'sent',
-            timestamp TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     ''')
     cursor.execute('''
@@ -56,7 +56,7 @@ def save_message(username, encrypted_text):
     conn = get_db_connection()
     cursor = conn.cursor(row_factory=dict_row)
     cursor.execute(
-        'INSERT INTO messages (username, encrypted_text, status) VALUES (%s, %s, \'sent\') RETURNING id, status, EXTRACT(EPOCH FROM timestamp) * 1000 as raw_timestamp',
+        'INSERT INTO messages (username, encrypted_text, status) VALUES (%s, %s, \'sent\') RETURNING id, status, TO_CHAR(timestamp, \'HH12:MI AM\') as formatted_time',
         (username, encrypted_text)
     )
     new_row = cursor.fetchone()
@@ -134,7 +134,7 @@ CHAT_HTML = """
 <html>
 <head>
     <title>Workspace Notes</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
     <style>
@@ -148,21 +148,24 @@ CHAT_HTML = """
         .notif-btn { padding: 6px 12px; background: #1f2937; border: 1px solid #374151; color: #38bdf8; border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; }
         .chat-box { background: #090d16; flex-grow: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
         
-        .msg { padding: 12px 16px; border-radius: 14px; max-width: 78%; font-size: 14px; word-wrap: break-word; line-height: 1.4; box-shadow: 0 2px 5px rgba(0,0,0,0.3); }
+        /* High-Contrast Message Blobs */
+        .msg { padding: 12px 16px; border-radius: 14px; max-width: 72%; font-size: 14px; word-wrap: break-word; line-height: 1.4; box-shadow: 0 2px 5px rgba(0,0,0,0.3); }
         .own { background: #2563eb; align-self: flex-end; color: #ffffff; border-bottom-right-radius: 2px; }
         .other { background: #1f2937; align-self: flex-start; color: #f3f4f6; border-bottom-left-radius: 2px; border: 1px solid #374151; }
         
         .footer-meta { font-size: 11px; opacity: 0.9; margin-top: 6px; display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
         .time-text { color: rgba(255, 255, 255, 0.7); }
         
+        /* High-Visibility Status Ticks */
         .status-pill { background: rgba(0, 0, 0, 0.35); padding: 2px 6px; border-radius: 4px; font-weight: 900; letter-spacing: 1px; }
         .status-sent { color: #9ca3af; }
-        .status-delivered { color: #facc15; }
-        .status-seen { color: #4ade80; }
+        .status-delivered { color: #facc15; } /* Bright Yellow */
+        .status-seen { color: #4ade80; } /* Neon Green */
 
         .input-bar { background: #0b0f19; padding: 14px 20px; border-top: 1px solid #1f2937; display: flex; gap: 10px; }
         .input-bar input { flex-grow: 1; padding: 10px 14px; background: #111827; border: 1px solid #374151; color: white; border-radius: 8px; font-size: 14px; }
         .input-bar button { padding: 10px 20px; background: #2563eb; border: none; color: white; font-weight: bold; border-radius: 8px; cursor: pointer; }
+        .input-bar button:hover { background: #1d4ed8; }
     </style>
 </head>
 <body>
@@ -172,7 +175,7 @@ CHAT_HTML = """
             <a href="{{ url_for('logout') }}" style="color:#9ca3af; text-decoration:none;">Exit</a>
         </div>
 
-        <div class="roster" id="roster">Connecting...</div>
+        <div class="roster" id="roster">Connecting to sync stream...</div>
 
         <div class="key-bar">
             <input type="password" id="secretKey" placeholder="Enter key to decrypt logs..." oninput="renderLogs()">
@@ -189,13 +192,8 @@ CHAT_HTML = """
 
     <script>
         const user = "{{ username }}";
-        const socket = io({ 
-            query: { username: user },
-            reconnection: true,
-            reconnectionAttempts: Infinity,
-            reconnectionDelay: 1000
-        });
-        let logs = JSON.parse(localStorage.getItem('sys_notes_v4')) || [];
+        const socket = io({ query: { username: user } });
+        let logs = JSON.parse(localStorage.getItem('sys_notes_v3')) || [];
 
         const DECOYS = [
             "Auto-sync complete. System cache refreshed.",
@@ -204,30 +202,12 @@ CHAT_HTML = """
             "Task checklist item updated by admin."
         ];
 
-        function formatLocalTime(timestamp) {
-            if (!timestamp) return '';
-            const d = new Date(Number(timestamp));
-            return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        }
-
         window.onload = function() {
             renderLogs();
             if ("Notification" in window && Notification.permission === "granted") {
                 document.querySelector('.notif-btn').innerText = "🔔 Alerts Active";
             }
         };
-
-        // Re-sync instantly when bringing the app back up on mobile
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') {
-                syncData();
-            }
-        });
-
-        function syncData() {
-            let lastId = logs.length > 0 ? logs[logs.length - 1].id : 0;
-            socket.emit('request_sync', { last_id: lastId });
-        }
 
         function enableNotifications() {
             if (!("Notification" in window)) {
@@ -237,18 +217,22 @@ CHAT_HTML = """
             Notification.requestPermission().then(permission => {
                 if (permission === "granted") {
                     document.querySelector('.notif-btn').innerText = "🔔 Alerts Active";
+                    new Notification("Workspace Alerts Enabled", {
+                        body: "You will now receive desktop notifications for new entries."
+                    });
                 }
             });
         }
 
         socket.on('connect', () => {
-            syncData();
+            let lastId = logs.length > 0 ? logs[logs.length - 1].id : 0;
+            socket.emit('request_sync', { last_id: lastId });
         });
 
         socket.on('sync_response', (data) => {
             if (data.length > 0) {
                 logs = logs.concat(data);
-                localStorage.setItem('sys_notes_v4', JSON.stringify(logs));
+                localStorage.setItem('sys_notes_v3', JSON.stringify(logs));
                 renderLogs();
                 checkUnread();
             }
@@ -265,7 +249,7 @@ CHAT_HTML = """
                     msg.status = data.status;
                 }
             });
-            localStorage.setItem('sys_notes_v4', JSON.stringify(logs));
+            localStorage.setItem('sys_notes_v3', JSON.stringify(logs));
             renderLogs();
         });
 
@@ -316,7 +300,7 @@ CHAT_HTML = """
                 div.innerHTML = `
                     <div>${content}</div>
                     <div class="footer-meta">
-                        <span class="time-text">${formatLocalTime(msg.raw_timestamp)}</span>
+                        <span class="time-text">${msg.formatted_time || ''}</span>
                         ${statusHtml}
                     </div>
                 `;
@@ -333,7 +317,7 @@ CHAT_HTML = """
             if (!text) return;
 
             if (text === '/hii') {
-                localStorage.removeItem('sys_notes_v4');
+                localStorage.removeItem('sys_notes_v3');
                 logs = [];
                 document.getElementById('secretKey').value = '';
                 input.value = '';
@@ -351,7 +335,7 @@ CHAT_HTML = """
         socket.on('broadcast_message', (msg) => {
             if (!logs.some(m => m.id === msg.id)) {
                 logs.push(msg);
-                localStorage.setItem('sys_notes_v4', JSON.stringify(logs));
+                localStorage.setItem('sys_notes_v3', JSON.stringify(logs));
                 renderLogs();
                 checkUnread();
 
@@ -411,7 +395,7 @@ def handle_sync(data):
     last_id = data.get('last_id', 0)
     conn = get_db_connection()
     cursor = conn.cursor(row_factory=dict_row)
-    cursor.execute('SELECT id, username, encrypted_text, status, EXTRACT(EPOCH FROM timestamp) * 1000 as raw_timestamp FROM messages WHERE id > %s ORDER BY id ASC', (last_id,))
+    cursor.execute('SELECT id, username, encrypted_text, status, TO_CHAR(timestamp, \'HH12:MI AM\') as formatted_time FROM messages WHERE id > %s ORDER BY id ASC', (last_id,))
     new_messages = cursor.fetchall()
     
     delivered_ids = [m['id'] for m in new_messages if m['username'] != request.args.get('username') and m['status'] == 'sent']
@@ -448,7 +432,7 @@ def handle_message(data):
         "username": data['username'],
         "encrypted_text": data['encrypted_text'],
         "status": initial_status,
-        "raw_timestamp": meta["raw_timestamp"]
+        "formatted_time": meta["formatted_time"]
     }
     emit('broadcast_message', full_message, broadcast=True)
 
