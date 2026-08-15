@@ -26,7 +26,6 @@ def get_db_connection():
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
-    # Using SERIAL PRIMARY KEY ensures every message gets a permanent, ordered ID number
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS messages (
             id SERIAL PRIMARY KEY,
@@ -42,7 +41,6 @@ def init_db():
 def save_message(username, encrypted_text):
     conn = get_db_connection()
     cursor = conn.cursor(row_factory=dict_row)
-    # INSERT ... RETURNING id, timestamp gives us the exact metadata created by the cloud database
     cursor.execute(
         'INSERT INTO messages (username, encrypted_text) VALUES (%s, %s) RETURNING id, timestamp',
         (username, encrypted_text)
@@ -65,25 +63,32 @@ LOGIN_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Security Firewall</title>
+    <title>Quick Notes</title>
+    <meta name="robots" content="noindex, nofollow, noarchive">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Notes">
+    <link rel="apple-touch-icon" href="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png">
     <style>
-        body { background-color: #0d1117; color: #c9d1d9; font-family: sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
-        .login-card { background: #161b22; padding: 30px; border-radius: 8px; border: 1px solid #30363d; box-shadow: 0 4px 10px rgba(0,0,0,0.5); width: 320px; }
-        h2 { color: #58a6ff; margin-top: 0; text-align: center; }
-        input { width: 100%; padding: 10px; margin: 10px 0; background: #0d1117; border: 1px solid #30363d; color: white; border-radius: 4px; box-sizing: border-box; }
-        button { width: 100%; padding: 10px; background: #238636; border: none; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; margin-top: 10px; }
-        button:hover { background: #2ea043; }
-        .error { color: #f85149; text-align: center; font-size: 14px; margin-bottom: 10px; }
+        body { background-color: #121212; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        .login-card { background: #1e1e1e; padding: 30px; border-radius: 12px; border: 1px solid #333; width: 320px; box-shadow: 0 4px 20px rgba(0,0,0,0.4); }
+        h2 { color: #ffffff; margin-top: 0; text-align: center; font-size: 20px; font-weight: 500; }
+        input { width: 100%; padding: 12px; margin: 10px 0; background: #2a2a2a; border: 1px solid #444; color: white; border-radius: 6px; box-sizing: border-box; font-size: 14px; }
+        button { width: 100%; padding: 12px; background: #333333; border: 1px solid #555; color: white; font-weight: bold; border-radius: 6px; cursor: pointer; margin-top: 10px; font-size: 14px; }
+        button:hover { background: #444444; }
+        .error { color: #ff6b6b; text-align: center; font-size: 13px; margin-bottom: 10px; }
     </style>
 </head>
 <body>
     <div class="login-card">
-        <h2>🔒 Security Firewall</h2>
+        <h2>📝 System Notes</h2>
         {% if error %}<div class="error">{{ error }}</div>{% endif %}
         <form method="POST">
-            <input type="text" name="username" placeholder="Username" required autocomplete="off">
-            <input type="password" name="answer" placeholder="Security Question Answer" required>
-            <button type="submit">Verify Identity</button>
+            <input type="text" name="username" placeholder="Workspace ID" required autocomplete="off">
+            <input type="password" name="answer" placeholder="Access Passcode" required>
+            <button type="submit">Open Workspace</button>
         </form>
     </div>
 </body>
@@ -94,84 +99,87 @@ CHAT_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Secure E2EE Chat</title>
+    <title>Quick Notes</title>
+    <meta name="robots" content="noindex, nofollow, noarchive">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Notes">
+    <link rel="apple-touch-icon" href="https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
     <style>
-        body { background-color: #0d1117; color: #c9d1d9; font-family: sans-serif; margin: 0; padding: 20px; display: flex; flex-direction: column; height: 95vh; }
+        body { background-color: #121212; color: #e0e0e0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; padding: 15px; display: flex; flex-direction: column; height: 95vh; box-sizing: border-box; }
         .container { max-width: 800px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; flex-grow: 1; }
-        .header { background: #161b22; padding: 15px; border-radius: 8px 8px 0 0; border: 1px solid #30363d; display: flex; justify-content: space-between; align-items: center; }
-        .roster-section { background: #0d1117; padding: 8px 15px; border-left: 1px solid #30363d; border-right: 1px solid #30363d; font-size: 13px; color: #8b949e; border-bottom: 1px solid #30363d;}
-        .online-badge { display: inline-block; padding: 2px 8px; background: #238636; color: white; border-radius: 10px; font-size: 11px; font-weight: bold; margin-left: 5px; }
-        .key-section { background: #21262d; padding: 15px; border-left: 1px solid #30363d; border-right: 1px solid #30363d; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-        .key-section input { flex-grow: 1; padding: 8px; background: #0d1117; border: 1px solid #30363d; color: #58a6ff; font-weight: bold; border-radius: 4px; }
-        .chat-box { background: #161b22; border: 1px solid #30363d; border-top: none; border-bottom: none; flex-grow: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 10px; }
-        .message { padding: 10px 15px; border-radius: 6px; max-width: 70%; word-wrap: break-word; }
-        .msg-own { background: #238636; align-self: flex-end; color: white; }
-        .msg-other { background: #30363d; align-self: flex-start; }
-        .meta { font-size: 11px; opacity: 0.7; margin-bottom: 4px; font-weight: bold; }
-        .input-section { background: #161b22; padding: 15px; border-radius: 0 0 8px 8px; border: 1px solid #30363d; display: flex; gap: 10px; }
-        .input-section input { flex-grow: 1; padding: 10px; background: #0d1117; border: 1px solid #30363d; color: white; border-radius: 4px; }
-        .input-section button { padding: 10px 20px; background: #1f6feb; border: none; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; }
-        .logout-btn { color: #f85149; text-decoration: none; font-size: 14px; }
+        .header { background: #1e1e1e; padding: 12px 18px; border-radius: 8px 8px 0 0; border: 1px solid #333; display: flex; justify-content: space-between; align-items: center; }
+        .roster-section { background: #121212; padding: 6px 15px; border-left: 1px solid #333; border-right: 1px solid #333; font-size: 12px; color: #888; border-bottom: 1px solid #333;}
+        .online-badge { display: inline-block; padding: 2px 8px; background: #444; color: #eee; border-radius: 10px; font-size: 11px; margin-left: 5px; }
+        .key-section { background: #1e1e1e; padding: 12px; border-left: 1px solid #333; border-right: 1px solid #333; display: flex; gap: 10px; align-items: center; }
+        .key-section input { flex-grow: 1; padding: 8px; background: #2a2a2a; border: 1px solid #444; color: #aaa; border-radius: 4px; font-size: 13px; }
+        .chat-box { background: #181818; border: 1px solid #333; border-top: none; border-bottom: none; flex-grow: 1; overflow-y: auto; padding: 15px; display: flex; flex-direction: column; gap: 10px; }
+        .message { padding: 8px 14px; border-radius: 8px; max-width: 75%; word-wrap: break-word; font-size: 14px; }
+        .msg-own { background: #2b3e50; align-self: flex-end; color: white; }
+        .msg-other { background: #2a2a2a; align-self: flex-start; color: #ddd; }
+        .meta { font-size: 10px; opacity: 0.6; margin-bottom: 3px; font-weight: 500; }
+        .input-section { background: #1e1e1e; padding: 12px; border-radius: 0 0 8px 8px; border: 1px solid #333; display: flex; gap: 10px; }
+        .input-section input { flex-grow: 1; padding: 10px; background: #2a2a2a; border: 1px solid #444; color: white; border-radius: 4px; }
+        .input-section button { padding: 10px 18px; background: #3a3a3a; border: 1px solid #555; color: white; font-weight: bold; border-radius: 4px; cursor: pointer; }
+        .logout-btn { color: #888; text-decoration: none; font-size: 13px; }
     </style>
 </head>
 <body>
     <div class="container">
         <div class="header">
-            <h3>Terminal Connected as: <span style="color:#58a6ff;">{{ username }}</span></h3>
-            <a href="{{ url_for('logout') }}" class="logout-btn">Disconnect</a>
+            <h3 style="margin:0; font-size:16px; font-weight:500;">Note Workspace: <span style="color:#aaa;">{{ username }}</span></h3>
+            <a href="{{ url_for('logout') }}" class="logout-btn">Close</a>
         </div>
         
         <div class="roster-section" id="rosterSection">
-            ⚡ Status: Checking active terminals...
+            Status: Connecting to sync server...
         </div>
         
         <div class="key-section">
-            <label style="font-size:13px; font-weight:bold;">Step 1: Enter Shared Secret Encryption Key:</label>
-            <input type="password" id="secretKey" placeholder="Type key to encrypt/decrypt messages..." oninput="updateChatDisplay()">
+            <label style="font-size:12px; color:#aaa;">View Filter Key:</label>
+            <input type="password" id="secretKey" placeholder="Enter filter key to render notes..." oninput="updateChatDisplay()">
         </div>
 
         <div class="chat-box" id="chatBox"></div>
 
         <div class="input-section">
-            <input type="text" id="messageInput" placeholder="Type an encrypted message..." autocomplete="off">
-            <button onclick="sendMessage()">Send</button>
+            <input type="text" id="messageInput" placeholder="Add a quick note entry..." autocomplete="off">
+            <button onclick="sendMessage()">Save Note</button>
         </div>
     </div>
 
     <script>
         const currentUsername = "{{ username }}";
         const socket = io({ query: { username: currentUsername } });
-        
-        // 1. Load data already saved locally on this hardware device
-        let messageHistory = JSON.parse(localStorage.getItem('smart_chat_history')) || [];
+        let messageHistory = JSON.parse(localStorage.getItem('sys_notes_data')) || [];
 
         window.onload = function() {
             updateChatDisplay();
-            if (Notification.permission !== "granted" && Notification.permission !== "denied") {
+            if ("Notification" in window && Notification.permission !== "granted") {
                 Notification.requestPermission();
             }
         };
 
-        // 2. Once connected, tell the server our highest known message ID
         socket.on('connect', function() {
             let lastId = messageHistory.length > 0 ? messageHistory[messageHistory.length - 1].id : 0;
             socket.emit('request_sync', { last_id: lastId });
         });
 
-        // 3. Receive ONLY the missing messages from the server
         socket.on('sync_response', function(newMessages) {
             if (newMessages.length > 0) {
                 messageHistory = messageHistory.concat(newMessages);
-                localStorage.setItem('smart_chat_history', JSON.stringify(messageHistory));
+                localStorage.setItem('sys_notes_data', JSON.stringify(messageHistory));
                 updateChatDisplay();
             }
         });
 
         socket.on('update_roster', function(usersList) {
             const roster = document.getElementById('rosterSection');
-            let html = "🟢 <b>Active Terminals:</b> ";
+            let html = "Active Editors: ";
             usersList.forEach(user => {
                 html += `<span class="online-badge">${user}</span> `;
             });
@@ -179,13 +187,13 @@ CHAT_HTML = """
         });
 
         function decryptData(cipherText, key) {
-            if (!key) return "🔒 [Encrypted Data]";
+            if (!key) return "📝 [System Note - Filter Required]";
             try {
                 let bytes = CryptoJS.AES.decrypt(cipherText, key);
                 let decryptedText = bytes.toString(CryptoJS.enc.Utf8);
-                return decryptedText ? decryptedText : "🔒 [Encrypted Data]";
+                return decryptedText ? decryptedText : "📝 [System Note - Filter Required]";
             } catch (e) {
-                return "🔒 [Encrypted Data]";
+                return "📝 [System Note - Filter Required]";
             }
         }
 
@@ -216,8 +224,19 @@ CHAT_HTML = """
             const plainText = input.value.trim();
 
             if (!plainText) return;
+
+            // 🚨 PANIC COMMAND: Typing '/hii' instantly wipes local storage
+            if (plainText === '/hii') {
+                localStorage.removeItem('sys_notes_data');
+                messageHistory = [];
+                document.getElementById('secretKey').value = '';
+                input.value = '';
+                updateChatDisplay();
+                return;
+            }
+
             if (!key) {
-                alert("Please enter your Shared Secret Encryption Key in Step 1 before sending!");
+                alert("Please enter a View Filter Key first!");
                 return;
             }
 
@@ -232,18 +251,17 @@ CHAT_HTML = """
         }
 
         socket.on('broadcast_message', function(msg) {
-            // Prevent duplicate entries if a broadcast loops
             if (!messageHistory.some(m => m.id === msg.id)) {
                 messageHistory.push(msg);
-                localStorage.setItem('smart_chat_history', JSON.stringify(messageHistory));
+                localStorage.setItem('sys_notes_data', JSON.stringify(messageHistory));
                 updateChatDisplay();       
             }
 
-            if (msg.username !== currentUsername && document.hidden) {
-                if (Notification.permission === "granted") {
-                    new Notification(`🔒 New Secure Message`, {
-                        body: `Incoming communication transmission from terminal: ${msg.username}`,
-                        icon: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f512.png"
+            if (msg.username !== currentUsername) {
+                if ("Notification" in window && Notification.permission === "granted") {
+                    new Notification("Notes Update", {
+                        body: "System note updated in shared workspace.",
+                        icon: "https://cdnjs.cloudflare.com/ajax/libs/twemoji/14.0.2/72x72/1f4dd.png"
                     });
                 }
             }
@@ -264,7 +282,7 @@ def login():
             session['username'] = username
             return redirect(url_for('chat'))
         else:
-            return render_template_string(LOGIN_HTML, error="Access Denied: Invalid Credentials.")
+            return render_template_string(LOGIN_HTML, error="Invalid Credentials.")
     return render_template_string(LOGIN_HTML, error=None)
 
 @app.route('/chat')
@@ -291,7 +309,6 @@ def handle_disconnect():
         del ACTIVE_USERS[request.sid]
         emit('update_roster', list(set(ACTIVE_USERS.values())), broadcast=True)
 
-# NEW: Look up only the rows greater than the client's last_id
 @socketio.on('request_sync')
 def handle_sync(data):
     last_id = data.get('last_id', 0)
@@ -305,7 +322,6 @@ def handle_sync(data):
 
 @socketio.on('new_message')
 def handle_message(data):
-    # Save message and return the specific metadata dictionary populated with ID
     meta = save_message(data['username'], data['encrypted_text'])
     full_message = {
         "id": meta["id"],
