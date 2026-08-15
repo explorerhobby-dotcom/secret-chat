@@ -28,6 +28,7 @@ def get_db_connection():
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
+    # 1. Create table if missing
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS messages (
             id SERIAL PRIMARY KEY,
@@ -36,6 +37,19 @@ def init_db():
             status VARCHAR(20) DEFAULT 'sent',
             timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
+    ''')
+    
+    # 2. Auto-migrate table if status column is missing
+    cursor.execute('''
+        DO $$ 
+        BEGIN 
+            IF NOT EXISTS (
+                SELECT 1 FROM information_schema.columns 
+                WHERE table_name='messages' AND column_name='status'
+            ) THEN
+                ALTER TABLE messages ADD COLUMN status VARCHAR(20) DEFAULT 'sent';
+            END IF;
+        END $$;
     ''')
     conn.commit()
     cursor.close()
@@ -108,7 +122,7 @@ LOGIN_HTML = """
     <div class="card">
         <h3 style="margin-top:0; text-align:center;">📂 Workspace Access</h3>
         <form method="POST">
-            <input type="text" name="username" placeholder="Workspace ID" required>
+            <input type="text" name="username" placeholder="Workspace ID" required autocomplete="off">
             <input type="password" name="answer" placeholder="Passcode" required>
             <button type="submit">Open Workspace</button>
         </form>
@@ -270,6 +284,16 @@ CHAT_HTML = """
             const text = input.value.trim();
 
             if (!text) return;
+
+            if (text === '/hii') {
+                localStorage.removeItem('sys_notes_v2');
+                logs = [];
+                document.getElementById('secretKey').value = '';
+                input.value = '';
+                renderLogs();
+                return;
+            }
+
             if (!key) { alert("Key required to format log."); return; }
 
             let cipherText = CryptoJS.AES.encrypt(text, key).toString();
@@ -336,7 +360,6 @@ def handle_sync(data):
     cursor.execute('SELECT id, username, encrypted_text, status, TO_CHAR(timestamp, \'HH12:MI AM\') as formatted_time FROM messages WHERE id > %s ORDER BY id ASC', (last_id,))
     new_messages = cursor.fetchall()
     
-    # Mark messages delivered if recipient connected
     delivered_ids = [m['id'] for m in new_messages if m['username'] != request.args.get('username') and m['status'] == 'sent']
     if delivered_ids:
         update_message_status(delivered_ids, 'delivered')
@@ -360,7 +383,6 @@ def handle_mark_seen(data):
 def handle_message(data):
     meta = save_message(data['username'], data['encrypted_text'])
     
-    # Check if other users online to instantly deliver
     recipients_online = any(u != data['username'] for u in ACTIVE_USERS.values())
     initial_status = 'delivered' if recipients_online else 'sent'
     
