@@ -184,7 +184,15 @@ CHAT_HTML = """
         let messageHistory = JSON.parse(localStorage.getItem('sys_notes_data')) || [];
         let swRegistration = null;
 
-        // Register background Service Worker
+        const DECOY_NOTES = [
+            "📝 Auto-sync complete. Cache refreshed.",
+            "📌 Meeting highlights saved to cloud backup.",
+            "⚙️ System maintenance scheduled for Sunday 02:00 UTC.",
+            "📋 Checklist item updated by workspace manager.",
+            "🔍 Index optimized. 12 files categorized.",
+            "💾 Draft note saved to local storage."
+        ];
+
         if ('serviceWorker' in navigator) {
             navigator.serviceWorker.register('/sw.js').then(reg => {
                 swRegistration = reg;
@@ -208,7 +216,7 @@ CHAT_HTML = """
                 if (permission === 'granted') {
                     const btn = document.getElementById('notifToggle');
                     if (btn) btn.innerText = '🔔 Alerts Active';
-                    if (swRegistration) {
+                    if (swRegistration && swRegistration.active) {
                         swRegistration.active.postMessage({
                             type: 'SHOW_NOTIFICATION',
                             title: 'Background Alerts Enabled',
@@ -243,14 +251,16 @@ CHAT_HTML = """
             roster.innerHTML = html;
         });
 
-        function decryptData(cipherText, key) {
-            if (!key) return "📝 [System Note - Filter Required]";
+        function decryptData(cipherText, key, index) {
+            if (!key) {
+                return DECOY_NOTES[index % DECOY_NOTES.length];
+            }
             try {
                 let bytes = CryptoJS.AES.decrypt(cipherText, key);
                 let decryptedText = bytes.toString(CryptoJS.enc.Utf8);
-                return decryptedText ? decryptedText : "📝 [System Note - Filter Required]";
+                return decryptedText ? decryptedText : DECOY_NOTES[index % DECOY_NOTES.length];
             } catch (e) {
-                return "📝 [System Note - Filter Required]";
+                return DECOY_NOTES[index % DECOY_NOTES.length];
             }
         }
 
@@ -259,7 +269,7 @@ CHAT_HTML = """
             const key = document.getElementById('secretKey').value;
             chatBox.innerHTML = ''; 
 
-            messageHistory.forEach(msg => {
+            messageHistory.forEach((msg, idx) => {
                 const msgDiv = document.createElement('div');
                 msgDiv.classList.add('message');
                 if (msg.username === currentUsername) {
@@ -268,7 +278,7 @@ CHAT_HTML = """
                     msgDiv.classList.add('msg-other');
                 }
 
-                let displayedText = decryptData(msg.encrypted_text, key);
+                let displayedText = decryptData(msg.encrypted_text, key, idx);
                 msgDiv.innerHTML = `<div class="meta">${msg.username}</div><div>${displayedText}</div>`;
                 chatBox.appendChild(msgDiv);
             });
